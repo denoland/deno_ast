@@ -923,7 +923,7 @@ impl<'a> JsxPrecompile<'a> {
             let attr_name = get_attr_name(jsx_attr, !is_component);
             let prop_key = if !is_text_valid_identifier(&attr_name) {
               let s = self.alloc_str(&attr_name);
-              PropertyKey::new_string_literal(SPAN, s, None, &self.ast)
+              PropertyKey::new_static_string_literal(SPAN, s, None, &self.ast)
             } else {
               PropertyKey::new_static_identifier(
                 SPAN,
@@ -939,7 +939,6 @@ impl<'a> JsxPrecompile<'a> {
                 PropertyKind::Init,
                 prop_key,
                 Expression::new_boolean_literal(SPAN, true, &self.ast),
-                false,
                 false,
                 false,
                 &self.ast,
@@ -986,7 +985,6 @@ impl<'a> JsxPrecompile<'a> {
                   value_expr,
                   false,
                   false,
-                  false,
                   &self.ast,
                 );
                 props.push(prop);
@@ -1002,7 +1000,6 @@ impl<'a> JsxPrecompile<'a> {
                         PropertyKind::Init,
                         prop_key,
                         e.clone_in(self.ast.allocator()),
-                        false,
                         false,
                         false,
                         &self.ast,
@@ -1039,7 +1036,6 @@ impl<'a> JsxPrecompile<'a> {
           PropertyKind::Init,
           children_key,
           expr,
-          false,
           false,
           false,
           &self.ast,

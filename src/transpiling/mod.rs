@@ -680,7 +680,7 @@ let N;
   let D = /* @__PURE__ */ function(D) {
     D["A"] = "value";
     return D;
-  }({});
+  }(_N.D || {});
   _N.D = D;
   const Value = _N.Value = 5;
 })(N || (N = {}));

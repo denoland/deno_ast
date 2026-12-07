@@ -75,7 +75,7 @@ impl<'a> VisitMut<'a> for ImportDeclsToVarDecls<'a> {
                   &self.ast,
                 );
                 props.push(BindingProperty::new(
-                  SPAN, key, value, false, false, &self.ast,
+                  SPAN, key, value, false, &self.ast,
                 ));
               }
               ImportDeclarationSpecifier::ImportSpecifier(s) => {
@@ -91,7 +91,7 @@ impl<'a> VisitMut<'a> for ImportDeclsToVarDecls<'a> {
                   SPAN, local_name, &self.ast,
                 );
                 props.push(BindingProperty::new(
-                  SPAN, key, value, shorthand, false, &self.ast,
+                  SPAN, key, value, shorthand, &self.ast,
                 ));
               }
               ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => {
@@ -288,7 +288,7 @@ fn create_await_import_expr<'a>(
             PropertyKey::new_static_identifier(SPAN, ident.name, ast)
           }
           ImportAttributeKey::StringLiteral(str_) => {
-            PropertyKey::new_string_literal(SPAN, str_.value, None, ast)
+            PropertyKey::new_static_string_literal(SPAN, str_.value, None, ast)
           }
         };
         attributes.push(ObjectPropertyKind::new_object_property(
@@ -303,7 +303,6 @@ fn create_await_import_expr<'a>(
           ),
           false,
           false,
-          false,
           ast,
         ));
       }
@@ -313,7 +312,6 @@ fn create_await_import_expr<'a>(
         PropertyKind::Init,
         PropertyKey::new_static_identifier(SPAN, "with", ast),
         Expression::new_object_expression(SPAN, attributes, ast),
-        false,
         false,
         false,
         ast,

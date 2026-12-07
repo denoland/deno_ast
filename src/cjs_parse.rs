@@ -607,7 +607,8 @@ fn is_non_side_effect_member_prop(member: &MemberExpression) -> bool {
 fn get_property_key_name(key: &PropertyKey) -> Option<String> {
   match key {
     PropertyKey::StaticIdentifier(ident) => Some(ident.name.to_string()),
-    PropertyKey::StringLiteral(str_lit) => {
+    PropertyKey::StaticStringLiteral(str_lit)
+    | PropertyKey::StringLiteral(str_lit) => {
       Some(str_lit.value.to_string_lossy())
     }
     _ => None,

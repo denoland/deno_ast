@@ -116,14 +116,16 @@ pub fn emit(
         base.as_str().ends_with('/'),
         "source map base should end with a slash"
       );
-      let new_sources: Vec<String> = source_map
+      let new_sources: Vec<Option<String>> = source_map
         .get_sources()
         .map(|source| {
-          ModuleSpecifier::parse(source)
-            .ok()
-            .and_then(|specifier| base.make_relative(&specifier))
-            .filter(|relative| !relative.is_empty())
-            .unwrap_or_else(|| source.to_string())
+          source.map(|source| {
+            ModuleSpecifier::parse(source)
+              .ok()
+              .and_then(|specifier| base.make_relative(&specifier))
+              .filter(|relative| !relative.is_empty())
+              .unwrap_or_else(|| source.to_string())
+          })
         })
         .collect();
       source_map.set_sources(new_sources);

@@ -592,11 +592,11 @@ fn parse_dynamic_import_attributes_from_expr(
       ObjectPropertyKind::ObjectProperty(prop) => prop,
       _ => return ImportAttributes::Unknown,
     };
-    if prop.kind != PropertyKind::Init || prop.computed {
+    if prop.kind != PropertyKind::Init || prop.key.is_computed() {
       return ImportAttributes::Unknown;
     }
     let key = match &prop.key {
-      PropertyKey::StringLiteral(s) => s.value.to_string_lossy(),
+      PropertyKey::StaticStringLiteral(s) => s.value.to_string_lossy(),
       PropertyKey::StaticIdentifier(ident) => ident.name.to_string(),
       _ => return ImportAttributes::Unknown,
     };
@@ -636,7 +636,7 @@ fn parse_import_attributes_from_options_object(
       _ => return ImportAttributes::Unknown,
     };
     let key = match &prop.key {
-      PropertyKey::StringLiteral(s) => s.value.to_string_lossy(),
+      PropertyKey::StaticStringLiteral(s) => s.value.to_string_lossy(),
       PropertyKey::StaticIdentifier(ident) => ident.name.to_string(),
       _ => continue,
     };
@@ -662,11 +662,11 @@ fn parse_import_attributes_from_object_lit(
       ObjectPropertyKind::ObjectProperty(prop) => prop,
       _ => return ImportAttributes::Unknown,
     };
-    if prop.computed {
+    if prop.key.is_computed() {
       return ImportAttributes::Unknown;
     }
     let key = match &prop.key {
-      PropertyKey::StringLiteral(s) => s.value.to_string_lossy(),
+      PropertyKey::StaticStringLiteral(s) => s.value.to_string_lossy(),
       PropertyKey::StaticIdentifier(ident) => ident.name.to_string(),
       _ => return ImportAttributes::Unknown,
     };

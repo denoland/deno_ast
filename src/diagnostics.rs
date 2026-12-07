@@ -489,32 +489,30 @@ fn print_snippet(
         continue;
       }
 
-      let padding_width;
-      let highlight_width;
-      if start_line_number == end_line_number {
-        let highlight_start = highlight.range.start.byte_index(source);
-        let highlight_end = highlight.range.end.byte_index(source);
-        padding_width =
-          display_width(source.range_text(line_start_pos, highlight_start));
-        highlight_width =
-          display_width(source.range_text(highlight_start, highlight_end));
-      } else if is_first_line {
-        let highlight_start = highlight.range.start.byte_index(source);
-        padding_width =
-          display_width(source.range_text(line_start_pos, highlight_start));
-        highlight_width =
-          display_width(source.range_text(highlight_start, line_end_pos));
-      } else {
-        // Last line of a multi-line highlight: underline only the offending
-        // text, skipping the line's leading indentation so the carets sit
-        // under the code rather than the whitespace.
-        let highlight_end = highlight.range.end.byte_index(source);
-        let line_prefix = source.range_text(line_start_pos, highlight_end);
-        let trimmed = line_prefix.trim_start();
-        let indent = &line_prefix[..line_prefix.len() - trimmed.len()];
-        padding_width = display_width(indent);
-        highlight_width = display_width(trimmed);
-      }
+      let (padding_width, highlight_width) =
+        if start_line_number == end_line_number {
+          let highlight_start = highlight.range.start.byte_index(source);
+          let highlight_end = highlight.range.end.byte_index(source);
+          (
+            display_width(source.range_text(line_start_pos, highlight_start)),
+            display_width(source.range_text(highlight_start, highlight_end)),
+          )
+        } else if is_first_line {
+          let highlight_start = highlight.range.start.byte_index(source);
+          (
+            display_width(source.range_text(line_start_pos, highlight_start)),
+            display_width(source.range_text(highlight_start, line_end_pos)),
+          )
+        } else {
+          // Last line of a multi-line highlight: underline only the offending
+          // text, skipping the line's leading indentation so the carets sit
+          // under the code rather than the whitespace.
+          let highlight_end = highlight.range.end.byte_index(source);
+          let line_prefix = source.range_text(line_start_pos, highlight_end);
+          let trimmed = line_prefix.trim_start();
+          let indent = &line_prefix[..line_prefix.len() - trimmed.len()];
+          (display_width(indent), display_width(trimmed))
+        };
 
       let underline =
         RepeatingCharFmt(highlight.style.underline_char(), highlight_width);
