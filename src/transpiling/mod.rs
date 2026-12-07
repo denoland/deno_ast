@@ -2202,6 +2202,55 @@ class A { @logged m() { return 1; } }
   }
 
   #[test]
+  fn test_transpile_namespaces_as_statement_bodies() {
+    // a namespace without runtime code
+    let code = transpile_with_options(
+      "file:///mod.ts",
+      concat!(
+        "while (a) module M {}\n",
+        "if (b) namespace N { export interface I {} type T = 1; }\n",
+      ),
+      &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(code, "while (a) {}\nif (b) {}\n");
+
+    // the transformer would drop the namespace's code
+    let err = transpile_with_options(
+      "file:///mod.ts",
+      "while (a) namespace M { export const x = 1; }",
+      &Default::default(),
+    )
+    .unwrap_err();
+    assert!(
+      err
+        .to_string()
+        .contains("Declaration cannot appear in a single-statement context"),
+      "{err}"
+    );
+  }
+
+  #[test]
+  fn test_transpile_ambient_errors_left_to_type_checker() {
+    // tsc reports these, but swc transpiled them
+    let code = transpile_with_options(
+      "file:///mod.ts",
+      "class A { declare x!: number; y = 1; }\n",
+      &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(code, "class A {\n  y = 1;\n}\n");
+
+    let code = transpile_with_options(
+      "file:///mod.d.ts",
+      "declare module \"x\" {\n  declare const foo: number;\n  export { foo };\n}\n",
+      &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(code, "");
+  }
+
+  #[test]
   fn test_transpile_verbatim_module_syntax_keeps_type_exports() {
     // TypeScript requires `export type` for these. swc kept them, which fails
     // when the module is loaded, instead of silently removing them.

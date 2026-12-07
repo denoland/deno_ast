@@ -79,7 +79,7 @@ pub fn type_strip(
     .into_iter()
     .filter(|diagnostic| {
       !is_ignored_diagnostic(diagnostic)
-        && !is_non_fatal_diagnostic(diagnostic, text)
+        && !is_non_fatal_diagnostic(diagnostic, &ret.program)
     })
     .collect::<Vec<_>>();
   if ret.fatal_error || !syntax_errors.is_empty() {

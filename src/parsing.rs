@@ -3,8 +3,12 @@
 use std::sync::Arc;
 
 use oxc::allocator::Allocator;
+use oxc::ast::ast::*;
+use oxc::ast_visit::Visit;
+use oxc::ast_visit::walk;
 use oxc::diagnostics::OxcDiagnostic;
 use oxc::parser::{ParseOptions, Parser};
+use oxc::span::GetSpan;
 use oxc::span::SourceType;
 
 use crate::MediaType;
@@ -217,7 +221,7 @@ fn parse<'a>(
         .chain(ret.diagnostics)
         .filter(|err| !is_ignored_diagnostic(err))
         .map(|err| {
-          let fatal = !is_non_fatal_diagnostic(&err, source_in_arena);
+          let fatal = !is_non_fatal_diagnostic(&err, &ret.program);
           let diagnostic = ParseDiagnostic::from_oxc_diagnostic(
             err,
             &specifier,
@@ -499,17 +503,22 @@ pub(crate) fn is_ignored_diagnostic(diagnostic: &OxcDiagnostic) -> bool {
 /// Errors swc recovered from that don't prevent transpiling.
 pub(crate) fn is_non_fatal_diagnostic(
   diagnostic: &OxcDiagnostic,
-  source_text: &str,
+  program: &Program<'_>,
 ) -> bool {
   if diagnostic.code.scope.as_deref() == Some("TS") {
     matches!(
       diagnostic.code.number.as_deref(),
       // A parameter cannot have a question mark and an initializer.
       Some("1015")
+      // A 'declare' modifier cannot be used in an already ambient context.
+        | Some("1038")
       // A 'return' statement can only be used within a function body.
         | Some("1108")
       // An implementation cannot be declared in ambient contexts.
         | Some("1183")
+      // A definite assignment assertion '!' is not permitted in this context
+      // (ex. `declare x!: T;` in a class).
+        | Some("1255")
     )
   } else {
     match diagnostic.message.as_ref() {
@@ -517,21 +526,99 @@ pub(crate) fn is_non_fatal_diagnostic(
       // Deno's CommonJS).
       "Unexpected import.meta expression" => true,
       // A TypeScript declaration as the body of a statement (ex.
-      // `if (a) type A = 1;`). Only types are accepted, as the transformer
-      // would remove the others (ex. an enum) along with their runtime code.
-      "Declaration cannot appear in a single-statement context" => diagnostic
-        .labels
-        .first()
-        .and_then(|label| source_text.get(label.offset() as usize..))
-        .is_some_and(|text| {
-          let keyword = text
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .next()
-            .unwrap_or_default();
-          matches!(keyword, "type" | "interface" | "declare")
-        }),
+      // `if (a) type A = 1;`). Only declarations without runtime code are
+      // accepted, as the transformer would remove the others (ex. an enum or
+      // an instantiated namespace) along with their runtime code.
+      "Declaration cannot appear in a single-statement context" => {
+        diagnostic.labels.first().is_some_and(|label| {
+          is_type_only_single_statement_declaration(program, label.offset())
+        })
+      }
       _ => false,
     }
+  }
+}
+
+/// Whether the declaration starting at `start` has no runtime code.
+fn is_type_only_single_statement_declaration(
+  program: &Program<'_>,
+  start: u32,
+) -> bool {
+  let Some(text) = program.source_text.get(start as usize..) else {
+    return false;
+  };
+  let keyword = text
+    .split(|c: char| !c.is_ascii_alphanumeric())
+    .next()
+    .unwrap_or_default();
+  match keyword {
+    "type" | "interface" | "declare" => true,
+    // ex. `while (a) module M {}`
+    "module" | "namespace" => {
+      let mut finder = NamespaceFinder { start, found: None };
+      finder.visit_program(program);
+      finder.found.unwrap_or(false)
+    }
+    _ => false,
+  }
+}
+
+/// Finds the namespace declaration starting at a position and records
+/// whether it is non-instantiated.
+struct NamespaceFinder {
+  start: u32,
+  found: Option<bool>,
+}
+
+impl<'a> Visit<'a> for NamespaceFinder {
+  fn visit_statement(&mut self, it: &Statement<'a>) {
+    if self.found.is_some() {
+      return;
+    }
+    let span = it.span();
+    if span.start > self.start || span.end <= self.start {
+      return;
+    }
+    if let Statement::TSNamespaceDeclaration(decl) = it
+      && decl.span.start == self.start
+    {
+      self.found = Some(is_non_instantiated_namespace(decl));
+      return;
+    }
+    walk::walk_statement(self, it);
+  }
+}
+
+fn is_non_instantiated_namespace(decl: &TSNamespaceDeclaration<'_>) -> bool {
+  decl.declare
+    || match &decl.body {
+      TSNamespaceDeclarationBody::TSNamespaceDeclaration(inner) => {
+        is_non_instantiated_namespace(inner)
+      }
+      TSNamespaceDeclarationBody::TSModuleBlock(block) => {
+        block.body.iter().all(is_type_only_statement)
+      }
+    }
+}
+
+fn is_type_only_statement(stmt: &Statement<'_>) -> bool {
+  match stmt {
+    Statement::EmptyStatement(_) => true,
+    Statement::ExportDeclaration(export) => {
+      is_type_only_declaration(&export.declaration)
+    }
+    _ => stmt.as_declaration().is_some_and(is_type_only_declaration),
+  }
+}
+
+fn is_type_only_declaration(decl: &Declaration<'_>) -> bool {
+  match decl {
+    Declaration::TSInterfaceDeclaration(_)
+    | Declaration::TSTypeAliasDeclaration(_) => true,
+    Declaration::TSNamespaceDeclaration(ns) => {
+      is_non_instantiated_namespace(ns)
+    }
+    _ => decl.declare(),
   }
 }
 
