@@ -14,7 +14,7 @@ all-features = true
 
 [features]
 cjs = ["visit"]
-codegen = ["oxc/codegen"]
+codegen = ["oxc/codegen", "dep:oxc_sourcemap"]
 dep_analysis = ["visit"]
 scopes = ["visit"]
 semantic = ["oxc/semantic"]
@@ -42,6 +42,9 @@ oxc = { version = "0.160.0", features = [
   "transformer",
   "ast_visit",
 ] }
+# Re-exported as `deno_ast::oxc::sourcemap`. Keep this requirement in sync with
+# oxc_codegen's so both resolve to the same crate (`CodegenReturn::map` type).
+oxc_sourcemap = { version = "10.0.0", optional = true }
 
 [dev-dependencies]
 pretty_assertions = "1.4.1"

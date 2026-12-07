@@ -61,6 +61,9 @@ pub mod oxc {
   pub use oxc::parser;
   #[cfg(feature = "semantic")]
   pub use oxc::semantic;
+  /// The `oxc_sourcemap` crate used by `oxc::codegen` (`CodegenReturn::map`).
+  #[cfg(feature = "codegen")]
+  pub use oxc_sourcemap as sourcemap;
   /// Re-export of `oxc::span` plus the string types (`Str`, `Ident`,
   /// `CompactStr`) that moved to `oxc::str` in oxc 0.134.
   pub mod span {

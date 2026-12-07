@@ -139,6 +139,7 @@ dependencies = [
  "deno_media_type",
  "deno_terminal",
  "oxc",
+ "oxc_sourcemap",
  "percent-encoding",
  "pretty_assertions",
  "serde",
