@@ -24,10 +24,10 @@ use crate::ParseDiagnostic;
 use crate::ParseDiagnostics;
 use crate::ParseDiagnosticsError;
 use crate::ParsedSource;
-use crate::emit;
 
 use deno_error::JsError;
 
+mod comments;
 mod helpers;
 mod jsx_precompile;
 mod transforms;
@@ -265,6 +265,9 @@ impl<'a> ParsedSource<'a> {
       self.text.as_ref(),
     );
 
+    let comment_anchors = (!emit_options.remove_comments)
+      .then(|| comments::CommentAnchors::collect(&self.program));
+
     // Apply custom pre-transforms
     if transpile_options.var_decl_imports {
       let mut strip_exports = transforms::StripExports::new(allocator);
@@ -364,13 +367,24 @@ impl<'a> ParsedSource<'a> {
       import_to_var.visit_program(&mut self.program);
     }
 
+    let trailing_comments = match comment_anchors {
+      Some(comment_anchors) => {
+        let trailing_comments =
+          comments::collect_trailing_comments(&self.program);
+        comment_anchors.prepare_comments(&mut self.program);
+        trailing_comments
+      }
+      None => Vec::new(),
+    };
+
     // Emit
     let file_name = self.specifier.as_str();
-    Ok(emit(
+    Ok(crate::emit::emit_with_trailing_comments(
       &self.program,
       self.text.as_ref(),
       file_name,
       emit_options,
+      &trailing_comments,
     )?)
   }
 }
@@ -1971,6 +1985,174 @@ class NoParameterProperties {
 }
 var _key, _key1;
 "#
+    );
+  }
+
+  #[test]
+  fn test_transpile_keeps_header_above_removed_statement() {
+    // the header was attached to the removed `import type`
+    let code = transpile_with_options(
+      "file:///mod.ts",
+      r#"// Copyright 2024 Foo. MIT license.
+
+import type { A } from "./a.ts";
+import { b } from "./b.ts";
+export const c: A = b;
+"#,
+      &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(
+      code,
+      r#"// Copyright 2024 Foo. MIT license.
+import { b } from "./b.ts";
+export const c = b;
+"#
+    );
+  }
+
+  #[test]
+  fn test_transpile_comments_like_swc() {
+    let code = transpile_with_options(
+      "file:///mod.ts",
+      r#"// header
+
+/** doc for type */
+type T = string;
+
+/** doc for interface, dropped like swc */
+interface I {
+  /** member doc */
+  x: number;
+}
+
+/** doc for fn */
+export function f(a: T): void {
+  const x = 1; // trailing line
+  if (x) {
+    return; // after return
+    // dangling in block
+  }
+  // dangling in function
+}
+
+const obj = {
+  a: 1, // trailing a
+  b: `x`, // after template
+};
+
+/**
+ * Indented
+ *   deeper
+ */
+export class C {
+  /**
+   * Method
+   */
+  m() {}
+}
+"#,
+      &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(
+      code,
+      r#"// header
+/** doc for type */
+/** doc for fn */
+export function f(a) {
+  const x = 1; // trailing line
+  if (x) {
+    return; // after return
+    // dangling in block
+  }
+  // dangling in function
+}
+const obj = {
+  a: 1, // trailing a
+  b: `x`
+};
+/**
+ * Indented
+ *   deeper
+ */
+export class C {
+  /**
+   * Method
+   */
+  m() {}
+}
+"#
+    );
+  }
+
+  #[test]
+  fn test_transpile_trailing_comments_keep_source_map() {
+    let source = r#"import type { T } from "./t.ts";
+const a: T = 1; // one
+function f() {
+  return a; // two
+}
+"#;
+    let options = TranspileOptions::default();
+    let with_map = transpile_with_emit_options(
+      "file:///mod.ts",
+      source,
+      &options,
+      &EmitOptions::default(),
+    )
+    .unwrap();
+    let (code, map) = split_inline_source_map(&with_map);
+    assert_eq!(
+      code,
+      "const a = 1; // one\nfunction f() {\n  return a; // two\n}\nexport {};\n"
+    );
+    // the comments are only appended to lines, so every mapping still points
+    // at the same text
+    let map_json = map.to_string();
+    let map = oxc_sourcemap::SourceMap::from_json_string(&map_json).unwrap();
+    let code_lines = code.lines().collect::<Vec<_>>();
+    let source_lines = source.lines().collect::<Vec<_>>();
+    let mut checked = 0;
+    for token in map.get_tokens() {
+      let generated = &code_lines[token.get_dst_line() as usize]
+        [token.get_dst_col() as usize..];
+      let original = &source_lines[token.get_src_line() as usize]
+        [token.get_src_col() as usize..];
+      let len = generated
+        .bytes()
+        .zip(original.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+      if ["a", "1", "f", "return"]
+        .iter()
+        .any(|t| generated.starts_with(t))
+      {
+        assert!(len > 0, "{generated:?} <- {original:?}");
+        checked += 1;
+      }
+    }
+    assert!(checked >= 4);
+
+    // the code is the same without a source map
+    assert_eq!(
+      transpile_with_options("file:///mod.ts", source, &options).unwrap(),
+      code
+    );
+    // and comments can still be removed
+    assert_eq!(
+      transpile_with_emit_options(
+        "file:///mod.ts",
+        source,
+        &options,
+        &EmitOptions {
+          source_map: SourceMapOption::None,
+          remove_comments: true,
+          ..Default::default()
+        },
+      )
+      .unwrap(),
+      "const a = 1;\nfunction f() {\n  return a;\n}\nexport {};\n"
     );
   }
 

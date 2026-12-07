@@ -77,7 +77,41 @@ pub fn emit(
   file_name: &str,
   emit_options: &EmitOptions,
 ) -> Result<EmittedSourceText, EmitError> {
-  let need_source_map = emit_options.source_map != SourceMapOption::None;
+  emit_with_trailing_comments(
+    program,
+    source_text,
+    file_name,
+    emit_options,
+    &[],
+  )
+}
+
+/// A trailing comment to print at the end of the generated line with the
+/// last code from its source line.
+#[derive(Debug)]
+pub(crate) struct TrailingComment<'a> {
+  /// 0-based source line, as in source maps.
+  pub source_line: u32,
+  pub text: &'a str,
+}
+
+/// Like [`emit`], also printing comments oxc's codegen doesn't print after
+/// the code they trail (see `TrailingComment`).
+pub(crate) fn emit_with_trailing_comments(
+  program: &Program<'_>,
+  source_text: &str,
+  file_name: &str,
+  emit_options: &EmitOptions,
+  trailing_comments: &[TrailingComment<'_>],
+) -> Result<EmittedSourceText, EmitError> {
+  let wants_source_map = emit_options.source_map != SourceMapOption::None;
+  let trailing_comments = if emit_options.remove_comments {
+    &[]
+  } else {
+    trailing_comments
+  };
+  // the source map is needed to place trailing comments
+  let need_source_map = wants_source_map || !trailing_comments.is_empty();
 
   let codegen_options = CodegenOptions {
     source_map_path: if need_source_map {
@@ -106,10 +140,16 @@ pub fn emit(
     .with_source_text(source_text)
     .build(program);
 
-  let mut src_buf = codegen_ret.code.into_bytes();
+  let code = match &codegen_ret.map {
+    Some(source_map) if !trailing_comments.is_empty() => {
+      append_trailing_comments(codegen_ret.code, source_map, trailing_comments)
+    }
+    _ => codegen_ret.code,
+  };
+  let mut src_buf = code.into_bytes();
   let mut map: Option<Vec<u8>> = None;
 
-  if need_source_map && let Some(mut source_map) = codegen_ret.map {
+  if wants_source_map && let Some(mut source_map) = codegen_ret.map {
     // Apply source_map_base: make source urls relative to the base url
     if let Some(base) = &emit_options.source_map_base {
       debug_assert!(
@@ -169,4 +209,109 @@ pub fn emit(
     text: unsafe { String::from_utf8_unchecked(src_buf) },
     source_map: map.map(|b| unsafe { String::from_utf8_unchecked(b) }),
   })
+}
+
+/// Appends each trailing comment to the end of the generated line holding
+/// the last mapped code from its source line. Text is only added at the ends
+/// of lines, so the source map stays correct.
+fn append_trailing_comments(
+  code: String,
+  source_map: &oxc_sourcemap::SourceMap,
+  trailing_comments: &[TrailingComment<'_>],
+) -> String {
+  use std::collections::HashMap;
+
+  // The last generated line for each source line. Nodes created by transforms
+  // map to the start of the file, so ignore those mappings when the first line
+  // has others.
+  let mut last_generated_line = HashMap::<u32, u32>::new();
+  let mut first_line_start_generated_line = None::<u32>;
+  for token in source_map.get_tokens() {
+    if token.get_source_id() != Some(0) {
+      continue;
+    }
+    let (src_line, dst_line) = (token.get_src_line(), token.get_dst_line());
+    if src_line == 0 && token.get_src_col() == 0 {
+      let line = first_line_start_generated_line.get_or_insert(dst_line);
+      *line = (*line).min(dst_line);
+      continue;
+    }
+    let line = last_generated_line.entry(src_line).or_insert(dst_line);
+    *line = (*line).max(dst_line);
+  }
+  if let Some(line) = first_line_start_generated_line {
+    last_generated_line.entry(0).or_insert(line);
+  }
+
+  let line_starts = line_starts(&code);
+  let mut appended = HashMap::<u32, String>::new();
+  for comment in trailing_comments {
+    let Some(&line) = last_generated_line.get(&comment.source_line) else {
+      // the code was removed
+      continue;
+    };
+    let line_text = generated_line(&code, &line_starts, line as usize);
+    // A template or block comment may continue on the next line, which
+    // would contain the comment.
+    if line_text.contains('`')
+      || line_text.rfind("/*").is_some_and(|open| {
+        line_text.rfind("*/").is_none_or(|close| close < open)
+      })
+    {
+      continue;
+    }
+    let text = appended.entry(line).or_default();
+    text.push(' ');
+    text.push_str(comment.text);
+  }
+  if appended.is_empty() {
+    return code;
+  }
+
+  let mut output = String::with_capacity(
+    code.len() + appended.values().map(String::len).sum::<usize>(),
+  );
+  for (index, &start) in line_starts.iter().enumerate() {
+    let line_text = generated_line(&code, &line_starts, index);
+    let end = start + line_text.len();
+    let next_start = line_starts.get(index + 1).copied().unwrap_or(code.len());
+    output.push_str(line_text);
+    if let Some(text) = appended.get(&(index as u32)) {
+      output.push_str(text);
+    }
+    output.push_str(&code[end..next_start]);
+  }
+  output
+}
+
+/// The text of a generated line, without its line terminator.
+fn generated_line<'a>(
+  code: &'a str,
+  line_starts: &[usize],
+  index: usize,
+) -> &'a str {
+  let start = line_starts[index];
+  let end = line_starts.get(index + 1).copied().unwrap_or(code.len());
+  code[start..end].trim_end_matches(is_line_terminator)
+}
+
+pub(crate) fn is_line_terminator(c: char) -> bool {
+  matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+}
+
+/// Byte offsets of the start of each line, splitting lines like source maps.
+pub(crate) fn line_starts(text: &str) -> Vec<usize> {
+  let mut starts = vec![0];
+  let mut chars = text.char_indices().peekable();
+  while let Some((i, c)) = chars.next() {
+    if is_line_terminator(c) {
+      if c == '\r' && chars.peek().is_some_and(|(_, next)| *next == '\n') {
+        chars.next();
+        starts.push(i + 2);
+      } else {
+        starts.push(i + c.len_utf8());
+      }
+    }
+  }
+  starts
 }
