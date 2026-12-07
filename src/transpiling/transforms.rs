@@ -4,6 +4,7 @@ use oxc::allocator::Allocator;
 use oxc::allocator::ArenaVec;
 use oxc::allocator::CloneIn;
 use oxc::allocator::GetAllocator;
+use oxc::allocator::TakeIn;
 use oxc::ast::ast::*;
 use oxc::ast::builder::AstBuilder;
 use oxc::ast_visit::VisitMut;
@@ -393,6 +394,254 @@ impl<'a> CjsScriptExports<'a> {
     }
     *stmts = new_stmts;
     program.source_type = program.source_type.with_script(true);
+  }
+}
+
+/// Moves the instance field initializers of classes with parameter properties
+/// into the constructor, after the parameter property assignments, like swc
+/// and tsc did.
+///
+/// oxc keeps field initializers in the class body, where they run before the
+/// constructor assigns the parameter properties, so an initializer reading
+/// one (`doubled = this.p * 2; constructor(public p) {}`) would see
+/// `undefined`.
+///
+/// This runs before oxc's TypeScript transform, which then inserts the
+/// parameter property assignments at the same place, before these.
+///
+/// The field declarations stay in the class body without their initializers.
+/// A computed key is assigned to a temporary variable in the declaration so it
+/// is only evaluated once: `[k()] = 1` becomes `[_key = k()];` and
+/// `this[_key] = 1;`.
+pub struct HoistFieldInitializers<'a> {
+  ast: AstBuilder<'a>,
+  source_text: &'a str,
+  /// Temporary variables to declare in each enclosing scope a `var` can be
+  /// declared in.
+  var_scopes: Vec<Vec<&'a str>>,
+  next_temp_var: usize,
+}
+
+impl<'a> HoistFieldInitializers<'a> {
+  pub fn new(allocator: &'a Allocator, source_text: &'a str) -> Self {
+    Self {
+      ast: AstBuilder::new(allocator),
+      source_text,
+      var_scopes: Vec::new(),
+      next_temp_var: 0,
+    }
+  }
+
+  /// Declares the temporary variables of the innermost var scope at the end
+  /// of its statements (they're hoisted).
+  fn pop_var_scope(&mut self, stmts: &mut ArenaVec<'a, Statement<'a>>) {
+    let names = self.var_scopes.pop().unwrap();
+    if names.is_empty() {
+      return;
+    }
+    let declarators = ArenaVec::from_iter_in(
+      names.into_iter().map(|name| {
+        VariableDeclarator::new(
+          SPAN,
+          BindingPattern::new_binding_identifier(SPAN, name, &self.ast),
+          None,
+          None,
+          false,
+          &self.ast,
+        )
+      }),
+      &self.ast,
+    );
+    stmts.push(Statement::from(Declaration::new_variable_declaration(
+      SPAN,
+      VariableDeclarationKind::Var,
+      declarators,
+      false,
+      &self.ast,
+    )));
+  }
+
+  /// Creates a temporary variable in the innermost var scope.
+  fn create_temp_var(&mut self) -> &'a str {
+    let name = loop {
+      let name = match self.next_temp_var {
+        0 => "_key".to_string(),
+        n => format!("_key{n}"),
+      };
+      self.next_temp_var += 1;
+      // conservatively avoid any name in the source
+      if !self.source_text.contains(name.as_str()) {
+        break self.ast.allocator().alloc_str(&name);
+      }
+    };
+    self.var_scopes.last_mut().unwrap().push(name);
+    name
+  }
+
+  fn hoist_field_initializers(&mut self, class: &mut Class<'a>) {
+    if class.declare {
+      return;
+    }
+    let has_parameter_properties = class.body.body.iter().any(|element| {
+      matches!(element, ClassElement::MethodDefinition(method)
+        if method.kind.is_constructor()
+          && method.value.body.is_some()
+          && method.value.params.items.iter().any(|p| p.has_modifier()))
+    });
+    if !has_parameter_properties {
+      return;
+    }
+
+    let mut assignments = Vec::new();
+    for element in class.body.body.iter_mut() {
+      let ClassElement::PropertyDefinition(prop) = element else {
+        continue;
+      };
+      if prop.r#static || prop.declare || prop.value.is_none() {
+        continue;
+      }
+      let member = match &mut prop.key {
+        PropertyKey::StaticIdentifier(ident) => {
+          MemberExpression::new_static_member_expression(
+            SPAN,
+            Expression::new_this_expression(SPAN, &self.ast),
+            IdentifierName::new(SPAN, ident.name, &self.ast),
+            false,
+            &self.ast,
+          )
+        }
+        PropertyKey::PrivateIdentifier(ident) => {
+          MemberExpression::new_private_field_expression(
+            SPAN,
+            Expression::new_this_expression(SPAN, &self.ast),
+            PrivateIdentifier::new(SPAN, ident.name, &self.ast),
+            false,
+            &self.ast,
+          )
+        }
+        PropertyKey::StaticStringLiteral(lit) => {
+          MemberExpression::new_computed_member_expression(
+            SPAN,
+            Expression::new_this_expression(SPAN, &self.ast),
+            Expression::StringLiteral(lit.clone_in(self.ast.allocator())),
+            false,
+            &self.ast,
+          )
+        }
+        PropertyKey::StaticNumericLiteral(lit) => {
+          MemberExpression::new_computed_member_expression(
+            SPAN,
+            Expression::new_this_expression(SPAN, &self.ast),
+            Expression::NumericLiteral(lit.clone_in(self.ast.allocator())),
+            false,
+            &self.ast,
+          )
+        }
+        PropertyKey::StaticBigIntLiteral(lit) => {
+          MemberExpression::new_computed_member_expression(
+            SPAN,
+            Expression::new_this_expression(SPAN, &self.ast),
+            Expression::BigIntLiteral(lit.clone_in(self.ast.allocator())),
+            false,
+            &self.ast,
+          )
+        }
+        key => {
+          let key = key.to_expression_mut();
+          // `[k()]` -> `[_key = k()]`
+          let name = self.create_temp_var();
+          let value = key.take_in(&self.ast);
+          *key = Expression::new_assignment_expression(
+            SPAN,
+            AssignmentOperator::Assign,
+            AssignmentTarget::new_assignment_target_identifier(
+              SPAN, name, &self.ast,
+            ),
+            value,
+            &self.ast,
+          );
+          MemberExpression::new_computed_member_expression(
+            SPAN,
+            Expression::new_this_expression(SPAN, &self.ast),
+            Expression::new_identifier(SPAN, name, &self.ast),
+            false,
+            &self.ast,
+          )
+        }
+      };
+      let value = prop.value.take().unwrap();
+      assignments.push(Statement::new_expression_statement(
+        SPAN,
+        Expression::new_assignment_expression(
+          SPAN,
+          AssignmentOperator::Assign,
+          AssignmentTarget::from(member),
+          value,
+          &self.ast,
+        ),
+        &self.ast,
+      ));
+    }
+    if assignments.is_empty() {
+      return;
+    }
+
+    let constructor_body = class
+      .body
+      .body
+      .iter_mut()
+      .find_map(|element| match element {
+        ClassElement::MethodDefinition(method)
+          if method.kind.is_constructor() =>
+        {
+          method.value.body.as_deref_mut()
+        }
+        _ => None,
+      })
+      .unwrap();
+    // after the `super()` call, where oxc puts the parameter properties
+    let position = constructor_body
+      .statements
+      .iter()
+      .position(|stmt| {
+        matches!(stmt, Statement::ExpressionStatement(stmt)
+          if stmt.expression.is_super_call_expression())
+      })
+      .map_or(0, |index| index + 1);
+    constructor_body
+      .statements
+      .splice(position..position, assignments);
+  }
+}
+
+impl<'a> VisitMut<'a> for HoistFieldInitializers<'a> {
+  fn visit_program(&mut self, it: &mut Program<'a>) {
+    self.var_scopes.push(Vec::new());
+    walk_mut::walk_program(self, it);
+    self.pop_var_scope(&mut it.body);
+  }
+
+  fn visit_function_body(&mut self, it: &mut FunctionBody<'a>) {
+    self.var_scopes.push(Vec::new());
+    walk_mut::walk_function_body(self, it);
+    self.pop_var_scope(&mut it.statements);
+  }
+
+  fn visit_static_block(&mut self, it: &mut StaticBlock<'a>) {
+    self.var_scopes.push(Vec::new());
+    walk_mut::walk_static_block(self, it);
+    self.pop_var_scope(&mut it.body);
+  }
+
+  fn visit_ts_module_block(&mut self, it: &mut TSModuleBlock<'a>) {
+    self.var_scopes.push(Vec::new());
+    walk_mut::walk_ts_module_block(self, it);
+    self.pop_var_scope(&mut it.body);
+  }
+
+  fn visit_class(&mut self, it: &mut Class<'a>) {
+    walk_mut::walk_class(self, it);
+    self.hoist_field_initializers(it);
   }
 }
 

@@ -276,6 +276,12 @@ impl<'a> ParsedSource<'a> {
       import_to_var.visit_program(&mut self.program);
     }
 
+    if self.program.source_type.is_typescript() {
+      let source_text = self.program.source_text;
+      transforms::HoistFieldInitializers::new(allocator, source_text)
+        .visit_program(&mut self.program);
+    }
+
     // Run precompile JSX pass BEFORE the OXC transformer so it sees raw JSX
     if transpile_options
       .jsx
@@ -597,6 +603,12 @@ pub fn transform_program<'a>(
     &crate::SourceTextInfo::new(program.source_text.into()),
   )?;
 
+  if program.source_type.is_typescript() {
+    let source_text = program.source_text;
+    transforms::HoistFieldInitializers::new(allocator, source_text)
+      .visit_program(program);
+  }
+
   let transform_options = build_transform_options(options, specifier);
 
   // Run semantic analysis
@@ -636,6 +648,9 @@ fn set_source_type_for_module_kind(
 /// Whether an error from oxc's semantic checks should prevent transpiling.
 fn is_fatal_semantic_error(err: &oxc::diagnostics::OxcDiagnostic) -> bool {
   err.severity == oxc::diagnostics::Severity::Error
+    // swc left TypeScript's errors (ex. a parameter property in a constructor
+    // overload) to the type checker
+    && err.code.scope.as_deref() != Some("TS")
     // swc didn't check for redeclarations (ex. `export const a = 1;
     // export function a() {}`) and transpiled them, leaving the error to the
     // type checker or the runtime.
@@ -829,10 +844,11 @@ let N;
 export class A {
   d;
   b;
-  c = 1;
+  c;
   e;
   constructor(d = D.A) {
     this.d = d;
+    this.c = 1;
     const e = "foo";
     this.e = e;
     console.log(N.Value);
@@ -1847,6 +1863,22 @@ class A { @logged m() { return 1; } }
   }
 
   #[test]
+  fn test_transpile_typescript_semantic_errors() {
+    // swc left these to the type checker
+    for source in [
+      // A parameter property is only allowed in a constructor implementation.
+      "class A { constructor(public p: number); constructor(public p: number) {} }",
+      // Constructor implementation is missing.
+      "class A { constructor(x: number); m() {} }",
+      // Ambient modules cannot be nested in other modules or namespaces.
+      "namespace N { declare module \"x\" {} }",
+    ] {
+      transpile_with_options("file:///mod.ts", source, &Default::default())
+        .unwrap_or_else(|err| panic!("{source}: {err}"));
+    }
+  }
+
+  #[test]
   fn test_transpile_cjs_with_import_meta() {
     with_parsed_program(
       "file:///mod.cjs",
@@ -1872,6 +1904,74 @@ class A { @logged m() { return 1; } }
         "'import', and 'export' cannot be used outside of module code"
       );
     });
+  }
+
+  #[test]
+  fn test_transpile_field_initializers_after_parameter_properties() {
+    // initializers run after the parameter properties are assigned, like
+    // swc and tsc, so they can read them
+    let code = transpile_with_options(
+      "file:///mod.ts",
+      r#"class Base { constructor(_x: number) {} }
+class C extends Base {
+  static s = 1;
+  doubled = this.p * 2;
+  #priv = this.p;
+  b;
+  "str" = 1;
+  [k()] = 2;
+  declare d: number;
+  constructor(public p: number, private q = 2) {
+    super(p);
+    console.log("ctor");
+  }
+}
+const f = () => class { [k()] = 3; constructor(readonly r: number) {} };
+class NoParameterProperties { a = 1; constructor(p: number) {} }
+"#,
+      &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(
+      code,
+      r#"class Base {
+  constructor(_x) {}
+}
+class C extends Base {
+  p;
+  q;
+  static s = 1;
+  doubled;
+  #priv;
+  b;
+  "str";
+  [_key = k()];
+  constructor(p, q = 2) {
+    super(p);
+    this.p = p;
+    this.q = q;
+    this.doubled = this.p * 2;
+    this.#priv = this.p;
+    this["str"] = 1;
+    this[_key] = 2;
+    console.log("ctor");
+  }
+}
+const f = () => class {
+  r;
+  [_key1 = k()];
+  constructor(r) {
+    this.r = r;
+    this[_key1] = 3;
+  }
+};
+class NoParameterProperties {
+  a = 1;
+  constructor(p) {}
+}
+var _key, _key1;
+"#
+    );
   }
 
   #[test]
