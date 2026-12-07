@@ -176,9 +176,13 @@ pub(crate) fn emit_with_trailing_comments(
       source_map.set_file(file.as_str());
     }
 
-    // Inline source contents if requested
+    // Inline source contents if requested. Codegen includes them, so remove
+    // them otherwise.
     if emit_options.inline_sources {
       source_map.set_source_contents(vec![Some(source_text)]);
+    } else {
+      let source_count = source_map.get_sources().count();
+      source_map.set_source_contents(vec![None; source_count]);
     }
 
     let map_buf = source_map.to_json_string().into_bytes();

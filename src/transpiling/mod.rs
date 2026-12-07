@@ -2157,6 +2157,64 @@ function f() {
   }
 
   #[test]
+  fn test_transpile_inline_sources() {
+    let specifier = ModuleSpecifier::parse("file:///mod.ts").unwrap();
+    let source = "const a: number = 1;\n";
+    let transpile = |emit_options: EmitOptions| {
+      let allocator = Allocator::default();
+      let mut parsed = parse_module(
+        &allocator,
+        ParseParams {
+          specifier: specifier.clone(),
+          text: source.into(),
+          media_type: MediaType::TypeScript,
+          capture_tokens: false,
+          maybe_source_type: None,
+          scope_analysis: false,
+        },
+      )
+      .unwrap();
+      parsed
+        .transpile(
+          &allocator,
+          &TranspileOptions::default(),
+          &TranspileModuleOptions::default(),
+          &emit_options,
+        )
+        .unwrap()
+    };
+
+    for inline_sources in [true, false] {
+      // a separate source map
+      let emitted = transpile(EmitOptions {
+        source_map: SourceMapOption::Separate,
+        inline_sources,
+        ..Default::default()
+      });
+      let map: serde_json::Value =
+        serde_json::from_str(emitted.source_map.as_deref().unwrap()).unwrap();
+      assert_eq!(
+        map.get("sourcesContent"),
+        inline_sources.then(|| serde_json::json!([source])).as_ref(),
+        "inline_sources: {inline_sources}"
+      );
+
+      // an inline source map
+      let emitted = transpile(EmitOptions {
+        source_map: SourceMapOption::Inline,
+        inline_sources,
+        ..Default::default()
+      });
+      let (_, map) = split_inline_source_map(&emitted.text);
+      assert_eq!(
+        map.get("sourcesContent").is_some(),
+        inline_sources,
+        "inline_sources: {inline_sources}"
+      );
+    }
+  }
+
+  #[test]
   fn test_transpile_no_decorators() {
     let specifier =
       ModuleSpecifier::parse("https://deno.land/x/mod.ts").unwrap();
