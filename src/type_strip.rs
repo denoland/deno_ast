@@ -29,6 +29,7 @@ use crate::SourceTextInfo;
 use crate::parsing::first_module_decl_span;
 use crate::parsing::is_ignored_diagnostic;
 use crate::parsing::is_non_fatal_diagnostic;
+use crate::parsing::label_binary_file_diagnostics;
 
 pub struct TypeStripOptions {
   /// Whether to parse the code as a module (`Some(true)`) or a script
@@ -63,13 +64,14 @@ pub fn type_strip(
     None => SourceType::ts().with_unambiguous(true),
   };
   let allocator = Allocator::default();
-  let ret = Parser::new(&allocator, text, source_type)
+  let mut ret = Parser::new(&allocator, text, source_type)
     .with_options(ParseOptions {
       parse_regular_expression: false,
       ..Default::default()
     })
     .with_config(TokensParserConfig)
     .parse();
+  label_binary_file_diagnostics(&mut ret.diagnostics, text, source_type);
 
   let source = || SourceTextInfo::from_string(text.to_string());
   let syntax_errors = ret

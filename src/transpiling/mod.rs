@@ -264,6 +264,12 @@ impl<'a> ParsedSource<'a> {
       &self.program.comments,
       self.text.as_ref(),
     );
+    ensure_no_classic_jsx_pragmas_with_automatic_runtime(
+      &self.program,
+      &transpile_options,
+      &self.specifier,
+      self.text_info_lazy(),
+    )?;
 
     let comment_anchors = (!emit_options.remove_comments)
       .then(|| comments::CommentAnchors::collect(&self.program));
@@ -346,7 +352,10 @@ impl<'a> ParsedSource<'a> {
           .collect(),
       )));
     }
-    let scoping = semantic_ret.semantic.into_scoping();
+    let mut scoping = semantic_ret.semantic.into_scoping();
+    if transpile_options.verbatim_module_syntax {
+      keep_type_export_specifiers(&self.program, &mut scoping);
+    }
     set_source_type_for_module_kind(&mut self.program, module_kind);
 
     // Run OXC transformer (TS strip, JSX, decorators, etc.)
@@ -448,6 +457,118 @@ fn maybe_upgrade_jsx_for_pragma<'a>(
     }),
     None => options.clone(),
   }
+}
+
+/// Errors on `@jsx` and `@jsxFrag` pragmas when the JSX runtime is
+/// automatic, where they have no effect, like swc did.
+fn ensure_no_classic_jsx_pragmas_with_automatic_runtime(
+  program: &Program<'_>,
+  options: &TranspileOptions,
+  specifier: &ModuleSpecifier,
+  text_info: &crate::SourceTextInfo,
+) -> Result<(), ParseDiagnosticsError> {
+  use oxc::ast::CommentKind;
+  use oxc::span::GetSpan;
+
+  if !program.source_type.is_jsx() {
+    return Ok(());
+  }
+  let mut is_automatic = match &options.jsx {
+    None => return Ok(()),
+    Some(JsxRuntime::Classic(_)) => false,
+    Some(JsxRuntime::Automatic(_) | JsxRuntime::Precompile(_)) => true,
+  };
+
+  // Like swc, the pragmas are read from the comments before the first
+  // statement, then those before each statement until one has a pragma.
+  let source_text = program.source_text;
+  let mut statement_starts = program.body.iter().map(|s| s.span().start);
+  let mut errors = Vec::new();
+  let mut group_start = 0;
+  loop {
+    let group_end = statement_starts.next();
+    let comments = program.comments.iter().filter(|comment| {
+      comment.kind != CommentKind::Line
+        && comment.span.start >= group_start
+        && group_end.is_none_or(|end| comment.span.end <= end)
+    });
+    let mut found = false;
+    let mut pragmas = Vec::new();
+    for comment in comments {
+      let text = comment.content_span().source_text(source_text);
+      for line in text.lines() {
+        let line = line.trim();
+        let line = line.strip_prefix('*').map_or(line, str::trim);
+        if !line.starts_with("@jsx") {
+          continue;
+        }
+        let mut words = line.split_whitespace();
+        while let Some(pragma) = words.next() {
+          let value = words.next();
+          match (pragma, value) {
+            ("@jsxRuntime", Some("classic")) => is_automatic = false,
+            ("@jsxRuntime", Some("automatic")) => is_automatic = true,
+            ("@jsxRuntime", Some(_)) => {
+              errors.push((
+                comment.span,
+                "Runtime must be either `classic` or `automatic`.",
+              ));
+              continue;
+            }
+            ("@jsxImportSource", Some(_)) => is_automatic = true,
+            ("@jsx", Some(value)) if is_valid_jsx_pragma(value) => {
+              pragmas.push((
+                comment.span,
+                "pragma cannot be set when runtime is automatic",
+              ));
+            }
+            ("@jsxFrag", Some(value)) if is_valid_jsx_pragma(value) => {
+              pragmas.push((
+                comment.span,
+                "pragmaFrag cannot be set when runtime is automatic",
+              ));
+            }
+            _ => continue,
+          }
+          found = true;
+        }
+      }
+    }
+    // the runtime is set by any pragma in the group
+    if is_automatic {
+      errors.extend(pragmas);
+    }
+    match group_end {
+      Some(end) if !found => group_start = end,
+      _ => break,
+    }
+  }
+
+  if errors.is_empty() {
+    return Ok(());
+  }
+  Err(ParseDiagnosticsError(
+    errors
+      .into_iter()
+      .map(|(span, message)| {
+        ParseDiagnostic::from_message(
+          message.to_string(),
+          specifier,
+          text_info.clone(),
+          span,
+        )
+      })
+      .collect(),
+  ))
+}
+
+/// Whether a pragma's value is an identifier or a member expression.
+fn is_valid_jsx_pragma(value: &str) -> bool {
+  use oxc::syntax::identifier::is_identifier_part;
+  use oxc::syntax::identifier::is_identifier_start;
+
+  value.starts_with(is_identifier_start)
+    && value.chars().all(|c| c == '.' || is_identifier_part(c))
 }
 
 fn jsx_import_source_pragma(
@@ -552,6 +673,77 @@ fn build_transform_options(
   }
 }
 
+/// With `verbatimModuleSyntax`, TypeScript requires `export type` to export
+/// a type, so swc kept `export { T }` (and `export default T`) for a type
+/// `T`, which then fails when the module is loaded. oxc's transformer removes
+/// them, so the references are unresolved to make it keep them.
+fn keep_type_export_specifiers(
+  program: &Program<'_>,
+  scoping: &mut oxc::semantic::Scoping,
+) {
+  use oxc::ast::ast::ExportDefaultDeclarationKind;
+  use oxc::ast::ast::IdentifierReference;
+  use oxc::ast::ast::ModuleExportName;
+  use oxc::ast::ast::Statement;
+
+  fn refers_to_type(
+    ident: &IdentifierReference<'_>,
+    scoping: &oxc::semantic::Scoping,
+  ) -> bool {
+    // the check oxc's transformer removes exports by
+    let reference = scoping.get_reference(ident.reference_id());
+    reference.symbol_id().is_some_and(|symbol_id| {
+      reference.is_type()
+        || scoping.symbol_flags(symbol_id).is_ambient()
+          && scoping
+            .symbol_redeclarations(symbol_id)
+            .iter()
+            .all(|r| r.flags.is_ambient())
+    })
+  }
+
+  let mut references = Vec::new();
+  for stmt in &program.body {
+    match stmt {
+      Statement::ExportNamedDeclaration(export)
+        if !export.export_kind.is_type() =>
+      {
+        references.extend(export.specifiers.iter().filter_map(|specifier| {
+          match &specifier.local {
+            ModuleExportName::IdentifierReference(ident)
+              if !specifier.export_kind.is_type() =>
+            {
+              Some(ident)
+            }
+            _ => None,
+          }
+        }));
+      }
+      Statement::ExportDefaultDeclaration(export) => {
+        if let ExportDefaultDeclarationKind::Identifier(ident) =
+          &export.declaration
+        {
+          references.push(&**ident);
+        }
+      }
+      _ => {}
+    }
+  }
+  for ident in references {
+    if refers_to_type(ident, scoping) {
+      let reference_id = ident.reference_id();
+      scoping.delete_reference(reference_id);
+      let reference = scoping.get_reference(reference_id);
+      let unresolved = oxc::syntax::reference::Reference::new(
+        reference.node_id(),
+        reference.scope_id(),
+        reference.flags(),
+      );
+      *scoping.get_reference_mut(reference_id) = unresolved;
+    }
+  }
+}
+
 /// oxc can't lower TC39 decorators, so error instead of emitting code that
 /// fails to parse in runtimes without native decorator support.
 fn ensure_no_ecma_decorators(
@@ -612,11 +804,10 @@ pub fn transform_program<'a>(
   module_kind: ModuleKind,
 ) -> Result<(), TransformProgramError> {
   ensure_no_fatal_diagnostics(diagnostics.for_module_kind(module_kind))?;
-  ensure_no_ecma_decorators(
-    program,
-    options,
-    specifier,
-    &crate::SourceTextInfo::new(program.source_text.into()),
+  let text_info = crate::SourceTextInfo::new(program.source_text.into());
+  ensure_no_ecma_decorators(program, options, specifier, &text_info)?;
+  ensure_no_classic_jsx_pragmas_with_automatic_runtime(
+    program, options, specifier, &text_info,
   )?;
 
   if program.source_type.is_typescript() {
@@ -630,7 +821,10 @@ pub fn transform_program<'a>(
 
   // Run semantic analysis
   let semantic_ret = SemanticBuilder::new().with_enum_eval(true).build(program);
-  let scoping = semantic_ret.semantic.into_scoping();
+  let mut scoping = semantic_ret.semantic.into_scoping();
+  if options.verbatim_module_syntax {
+    keep_type_export_specifiers(program, &mut scoping);
+  }
   set_source_type_for_module_kind(program, module_kind);
 
   // Run transformer
@@ -1695,6 +1889,77 @@ class A { @logged m() { return 1; } }
   }
 
   #[test]
+  fn test_transpile_classic_jsx_pragmas_with_automatic_runtime() {
+    let automatic = TranspileOptions {
+      jsx: Some(JsxRuntime::Automatic(JsxAutomaticOptions {
+        development: false,
+        import_source: Some("react".to_string()),
+      })),
+      ..Default::default()
+    };
+    let errors =
+      |source: &str, options: &TranspileOptions| match transpile_with_options(
+        "file:///mod.tsx",
+        source,
+        options,
+      ) {
+        Ok(_) => Vec::new(),
+        Err(TranspileError::ParseErrors(err)) => {
+          err.0.iter().map(|d| d.message().to_string()).collect()
+        }
+        Err(err) => panic!("{source}: {err}"),
+      };
+
+    assert_eq!(
+      errors("/** @jsxFrag null */\nconst a = <></>;\n", &automatic),
+      ["pragmaFrag cannot be set when runtime is automatic"]
+    );
+    assert_eq!(
+      errors(
+        "/** @jsx h\n * @jsxFrag f */\nconst a = <div />;\n",
+        &automatic
+      ),
+      [
+        "pragma cannot be set when runtime is automatic",
+        "pragmaFrag cannot be set when runtime is automatic",
+      ]
+    );
+    assert_eq!(
+      errors("/** @jsxRuntime foo */\nconst a = <div />;\n", &automatic),
+      ["Runtime must be either `classic` or `automatic`."]
+    );
+    // the classic runtime
+    assert!(
+      errors(
+        "/** @jsx h @jsxRuntime classic */\nconst a = <div />;\n",
+        &automatic
+      )
+      .is_empty()
+    );
+    assert!(
+      errors(
+        "/** @jsxFrag null */\nconst a = <div />;\n",
+        &TranspileOptions {
+          jsx: Some(JsxRuntime::Classic(Default::default())),
+          ..Default::default()
+        }
+      )
+      .is_empty()
+    );
+    // `@jsxImportSource` makes the runtime automatic
+    assert_eq!(
+      errors(
+        "/** @jsxImportSource preact */\n/** @jsx h */\nconst a = <div />;\n",
+        &TranspileOptions {
+          jsx: Some(JsxRuntime::Classic(Default::default())),
+          ..Default::default()
+        }
+      ),
+      ["pragma cannot be set when runtime is automatic"]
+    );
+  }
+
+  #[test]
   fn test_transpile_jsx_script_runtime_import_follows_module_kind() {
     let options = TranspileOptions {
       jsx: Some(JsxRuntime::Automatic(JsxAutomaticOptions {
@@ -1934,6 +2199,56 @@ class A { @logged m() { return 1; } }
         "{source}: {err}"
       );
     }
+  }
+
+  #[test]
+  fn test_transpile_verbatim_module_syntax_keeps_type_exports() {
+    // TypeScript requires `export type` for these. swc kept them, which fails
+    // when the module is loaded, instead of silently removing them.
+    let options = TranspileOptions {
+      verbatim_module_syntax: true,
+      ..Default::default()
+    };
+    let code = transpile_with_options(
+      "file:///mod.ts",
+      concat!(
+        "import type { T } from \"./a.ts\";\n",
+        "interface I {}\n",
+        "type U = 1;\n",
+        "export { T, I as J, type U };\n",
+        "export default I;\n",
+      ),
+      &options,
+    )
+    .unwrap();
+    assert_eq!(code, "export { T, I as J };\nexport default I;\n");
+
+    // they're still removed without it
+    let code = transpile_with_options(
+      "file:///mod.ts",
+      "import type { T } from \"./a.ts\";\nexport { T };\nexport const a = 1;\n",
+      &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(code, "export const a = 1;\n");
+  }
+
+  #[test]
+  fn test_parse_binary_file_points_at_replacement_character() {
+    // invalid UTF-8 is decoded as U+FFFD, which is only an error outside of
+    // literals and comments
+    let source = concat!(
+      "/* \u{FFFD} */ let t = `\u{FFFD}${a}`;\n",
+      "let s = \"\u{FFFD}\";\n",
+      "let x = <div title=\"\u{FFFD}\">\u{FFFD}</div>;\n",
+      "let z = \u{FFFD};\n",
+    );
+    with_parsed_program("file:///mod.tsx", source, |_, parsed| {
+      let err = parsed.unwrap_err();
+      assert_eq!(err.message(), "File appears to be binary.");
+      let position = err.display_position();
+      assert_eq!((position.line_number, position.column_number), (4, 9));
+    });
   }
 
   #[test]

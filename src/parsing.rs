@@ -134,6 +134,12 @@ fn parse<'a>(
     }
   }
 
+  label_binary_file_diagnostics(
+    &mut ret.diagnostics,
+    source_in_arena,
+    ret.program.source_type,
+  );
+
   let source_text_info = || SourceTextInfo::new(source.clone());
 
   // Check for fatal parse errors
@@ -290,6 +296,98 @@ pub(crate) fn first_module_decl_span(
     .body
     .iter()
     .find_map(|stmt| stmt.as_module_declaration().map(GetSpan::span))
+}
+
+/// oxc reports a U+FFFD (what invalid UTF-8 is decoded to) outside of a
+/// string or comment as "File appears to be binary." without a position.
+/// Point it at the character, like swc did.
+pub(crate) fn label_binary_file_diagnostics(
+  diagnostics: &mut [OxcDiagnostic],
+  source_text: &str,
+  source_type: SourceType,
+) {
+  fn is_unlabeled_binary_file(diagnostic: &OxcDiagnostic) -> bool {
+    diagnostic.labels.is_empty()
+      && diagnostic.code.scope.as_deref() == Some("TS")
+      && diagnostic.code.number.as_deref() == Some("1490")
+  }
+
+  if !diagnostics.iter().any(is_unlabeled_binary_file) {
+    return;
+  }
+  let Some(position) = binary_char_position(source_text, source_type) else {
+    return;
+  };
+  let span = oxc::span::Span::sized(position, '\u{FFFD}'.len_utf8() as u32);
+  for diagnostic in diagnostics.iter_mut() {
+    if is_unlabeled_binary_file(diagnostic) {
+      *diagnostic = diagnostic.clone().with_label(span);
+    }
+  }
+}
+
+/// The position of the first U+FFFD that isn't in a comment or literal,
+/// which is where the lexer stopped.
+fn binary_char_position(
+  source_text: &str,
+  source_type: SourceType,
+) -> Option<u32> {
+  use oxc::ast::ast::*;
+  use oxc::ast_visit::Visit;
+  use oxc::span::Span;
+
+  #[derive(Default)]
+  struct LiteralSpans(Vec<Span>);
+  impl<'a> Visit<'a> for LiteralSpans {
+    fn visit_string_literal(&mut self, it: &StringLiteral<'a>) {
+      self.0.push(it.span);
+    }
+    fn visit_template_element(&mut self, it: &TemplateElement<'a>) {
+      self.0.push(it.span);
+    }
+    fn visit_reg_exp_literal(&mut self, it: &RegExpLiteral<'a>) {
+      self.0.push(it.span);
+    }
+    fn visit_jsx_text(&mut self, it: &JSXText<'a>) {
+      self.0.push(it.span);
+    }
+    fn visit_hashbang(&mut self, it: &Hashbang<'a>) {
+      self.0.push(it.span);
+    }
+  }
+
+  // The lexer stops at the character, so parse the text with each one
+  // replaced by a character of the same length to find the literals and
+  // comments: an identifier, which keeps an expression, or a space, which
+  // keeps the code between two tokens.
+  for replacement in ["\u{3042}", "\u{2002}"] {
+    debug_assert_eq!(replacement.len(), '\u{FFFD}'.len_utf8());
+    let allocator = Allocator::default();
+    let text =
+      allocator.alloc_str(&source_text.replace('\u{FFFD}', replacement));
+    let ret = Parser::new(&allocator, text, source_type)
+      .with_options(ParseOptions {
+        parse_regular_expression: false,
+        ..Default::default()
+      })
+      .parse();
+    if ret.fatal_error {
+      continue;
+    }
+    let mut literals = LiteralSpans::default();
+    literals.visit_program(&ret.program);
+    let mut skipped = literals.0;
+    skipped.extend(ret.program.comments.iter().map(|comment| comment.span));
+    return source_text
+      .match_indices('\u{FFFD}')
+      .map(|(index, _)| index as u32)
+      .find(|&index| {
+        !skipped
+          .iter()
+          .any(|span| span.start <= index && index < span.end)
+      });
+  }
+  source_text.find('\u{FFFD}').map(|index| index as u32)
 }
 
 /// The most unterminated strings to recover from in one source.
