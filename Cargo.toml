@@ -21,6 +21,7 @@ semantic = ["oxc/semantic"]
 emit = ["codegen", "dep:base64"]
 transforms = ["semantic"]
 transpiling = ["emit", "transforms", "visit"]
+type_strip = ["visit"]
 visit = ["oxc/ast_visit"]
 
 [dependencies]

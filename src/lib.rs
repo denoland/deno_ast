@@ -27,6 +27,8 @@ mod str_ext;
 mod text_changes;
 #[cfg(feature = "transpiling")]
 mod transpiling;
+#[cfg(feature = "type_strip")]
+mod type_strip;
 mod types;
 
 #[cfg(feature = "cjs")]
@@ -45,6 +47,8 @@ pub use str_ext::*;
 pub use text_changes::*;
 #[cfg(feature = "transpiling")]
 pub use transpiling::*;
+#[cfg(feature = "type_strip")]
+pub use type_strip::*;
 pub use types::*;
 
 pub type ModuleSpecifier = url::Url;
