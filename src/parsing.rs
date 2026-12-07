@@ -211,7 +211,7 @@ fn parse<'a>(
         .chain(ret.diagnostics)
         .filter(|err| !is_ignored_diagnostic(err))
         .map(|err| {
-          let fatal = !is_non_fatal_diagnostic(&err);
+          let fatal = !is_non_fatal_diagnostic(&err, source_in_arena);
           let diagnostic = ParseDiagnostic::from_oxc_diagnostic(
             err,
             &specifier,
@@ -282,7 +282,7 @@ fn unparsed_source_start(
 
 /// Finds the span of the first `import`/`export` statement in a program, used
 /// to point at module syntax that appears in a script.
-fn first_module_decl_span(
+pub(crate) fn first_module_decl_span(
   program: &oxc::ast::ast::Program,
 ) -> Option<oxc::span::Span> {
   use oxc::span::GetSpan;
@@ -383,7 +383,7 @@ fn unterminated_string_at_line_break(
 }
 
 /// Diagnostics oxc reports that swc didn't, and that don't affect emit.
-fn is_ignored_diagnostic(diagnostic: &OxcDiagnostic) -> bool {
+pub(crate) fn is_ignored_diagnostic(diagnostic: &OxcDiagnostic) -> bool {
   diagnostic.code.scope.as_deref() == Some("TS")
     && matches!(
       diagnostic.code.number.as_deref(),
@@ -399,19 +399,41 @@ fn is_ignored_diagnostic(diagnostic: &OxcDiagnostic) -> bool {
 }
 
 /// Errors swc recovered from that don't prevent transpiling.
-fn is_non_fatal_diagnostic(diagnostic: &OxcDiagnostic) -> bool {
+pub(crate) fn is_non_fatal_diagnostic(
+  diagnostic: &OxcDiagnostic,
+  source_text: &str,
+) -> bool {
   if diagnostic.code.scope.as_deref() == Some("TS") {
     matches!(
       diagnostic.code.number.as_deref(),
+      // A parameter cannot have a question mark and an initializer.
+      Some("1015")
       // A 'return' statement can only be used within a function body.
-      Some("1108")
+        | Some("1108")
       // An implementation cannot be declared in ambient contexts.
         | Some("1183")
     )
   } else {
-    // `import.meta` in a script. It may still work at runtime (ex. in Deno's
-    // CommonJS).
-    diagnostic.message == "Unexpected import.meta expression"
+    match diagnostic.message.as_ref() {
+      // `import.meta` in a script. It may still work at runtime (ex. in
+      // Deno's CommonJS).
+      "Unexpected import.meta expression" => true,
+      // A TypeScript declaration as the body of a statement (ex.
+      // `if (a) type A = 1;`). Only types are accepted, as the transformer
+      // would remove the others (ex. an enum) along with their runtime code.
+      "Declaration cannot appear in a single-statement context" => diagnostic
+        .labels
+        .first()
+        .and_then(|label| source_text.get(label.offset() as usize..))
+        .is_some_and(|text| {
+          let keyword = text
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .next()
+            .unwrap_or_default();
+          matches!(keyword, "type" | "interface" | "declare")
+        }),
+      _ => false,
+    }
   }
 }
 

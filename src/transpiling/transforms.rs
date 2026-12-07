@@ -9,6 +9,7 @@ use oxc::ast::ast::*;
 use oxc::ast::builder::AstBuilder;
 use oxc::ast_visit::VisitMut;
 use oxc::ast_visit::walk_mut;
+use oxc::span::GetSpan;
 use oxc::span::SPAN;
 use oxc::syntax::operator::AssignmentOperator;
 
@@ -394,6 +395,37 @@ impl<'a> CjsScriptExports<'a> {
     }
     *stmts = new_stmts;
     program.source_type = program.source_type.with_script(true);
+  }
+}
+
+/// Replaces TypeScript types that are the body of a label (ex.
+/// `label: interface A {}`) with an empty statement, like swc did. oxc's
+/// transformer only removes them from statement lists and the bodies of
+/// other statements.
+pub struct RemoveLabeledTypes<'a> {
+  ast: AstBuilder<'a>,
+}
+
+impl<'a> RemoveLabeledTypes<'a> {
+  pub fn new(allocator: &'a Allocator) -> Self {
+    Self {
+      ast: AstBuilder::new(allocator),
+    }
+  }
+}
+
+impl<'a> VisitMut<'a> for RemoveLabeledTypes<'a> {
+  fn visit_labeled_statement(&mut self, it: &mut LabeledStatement<'a>) {
+    let is_type = match &it.body {
+      Statement::TSTypeAliasDeclaration(_)
+      | Statement::TSInterfaceDeclaration(_) => true,
+      body => body.as_declaration().is_some_and(|d| d.declare()),
+    };
+    if is_type {
+      it.body = Statement::new_empty_statement(it.body.span(), &self.ast);
+    } else {
+      walk_mut::walk_labeled_statement(self, it);
+    }
   }
 }
 

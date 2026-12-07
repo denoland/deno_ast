@@ -283,6 +283,8 @@ impl<'a> ParsedSource<'a> {
       let source_text = self.program.source_text;
       transforms::HoistFieldInitializers::new(allocator, source_text)
         .visit_program(&mut self.program);
+      transforms::RemoveLabeledTypes::new(allocator)
+        .visit_program(&mut self.program);
     }
 
     // Run precompile JSX pass BEFORE the OXC transformer so it sees raw JSX
@@ -621,6 +623,7 @@ pub fn transform_program<'a>(
     let source_text = program.source_text;
     transforms::HoistFieldInitializers::new(allocator, source_text)
       .visit_program(program);
+    transforms::RemoveLabeledTypes::new(allocator).visit_program(program);
   }
 
   let transform_options = build_transform_options(options, specifier);
@@ -1889,6 +1892,47 @@ class A { @logged m() { return 1; } }
     ] {
       transpile_with_options("file:///mod.ts", source, &Default::default())
         .unwrap_or_else(|err| panic!("{source}: {err}"));
+    }
+  }
+
+  #[test]
+  fn test_transpile_parameter_with_question_mark_and_initializer() {
+    // swc reported this but transpiled it
+    let code = transpile_with_options(
+      "file:///mod.ts",
+      "function f(a?: number = 1) {}\n",
+      &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(code, "function f(a = 1) {}\n");
+  }
+
+  #[test]
+  fn test_transpile_types_as_statement_bodies() {
+    let code = transpile_with_options(
+      "file:///mod.ts",
+      concat!(
+        "if (a) type A = 1;\n",
+        "while (b) interface B {}\n",
+        "if (c) declare const c: number;\n",
+        "label: interface X {}\n",
+      ),
+      &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(code, "if (a) {}\nwhile (b) {}\nif (c) {}\nlabel:;\n");
+
+    // the transformer would drop these along with their runtime code
+    for source in ["if (a) enum E { A }", "if (a) abstract class Y {}"] {
+      let err =
+        transpile_with_options("file:///mod.ts", source, &Default::default())
+          .unwrap_err();
+      assert!(
+        err
+          .to_string()
+          .contains("Declaration cannot appear in a single-statement context"),
+        "{source}: {err}"
+      );
     }
   }
 
