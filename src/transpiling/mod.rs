@@ -2251,6 +2251,62 @@ class A { @logged m() { return 1; } }
   }
 
   #[test]
+  fn test_transpile_decorator_helpers_below_header() {
+    let options = TranspileOptions {
+      decorators: DecoratorsTranspileOption::LegacyTypeScript {
+        emit_metadata: false,
+      },
+      ..Default::default()
+    };
+    let code = transpile_with_options(
+      "file:///mod.ts",
+      concat!(
+        "// Copyright 2024 the authors. MIT license.\n",
+        "\n",
+        "/** The decorator. */\n",
+        "function dec(..._: any[]) {}\n",
+        "class A { @dec m() {} }\n",
+      ),
+      &options,
+    )
+    .unwrap();
+    assert!(
+      code.starts_with(concat!(
+        "// Copyright 2024 the authors. MIT license.\n",
+        "function _decorate("
+      )),
+      "{code}"
+    );
+    // the comment documenting the first statement stays with it
+    assert!(
+      code.contains("/** The decorator. */\nfunction dec("),
+      "{code}"
+    );
+
+    // after directives, and when the first statement is removed
+    let code = transpile_with_options(
+      "file:///mod.ts",
+      concat!(
+        "\"use strict\";\n",
+        "/*! license */\n",
+        "import type { T } from \"./t.ts\";\n",
+        "function dec(..._: any[]) {}\n",
+        "class A { @dec m() {} }\n",
+      ),
+      &options,
+    )
+    .unwrap();
+    assert!(
+      code.starts_with(concat!(
+        "\"use strict\";\n",
+        "/*! license */\n",
+        "function _decorate("
+      )),
+      "{code}"
+    );
+  }
+
+  #[test]
   fn test_transpile_verbatim_module_syntax_keeps_type_exports() {
     // TypeScript requires `export type` for these. swc kept them, which fails
     // when the module is loaded, instead of silently removing them.

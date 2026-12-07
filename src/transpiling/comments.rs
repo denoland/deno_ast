@@ -22,6 +22,7 @@ use oxc::ast::ast::*;
 use oxc::ast_visit::Visit;
 use oxc::ast_visit::walk;
 use oxc::span::GetSpan;
+use oxc::span::GetSpanMut;
 
 use crate::emit::TrailingComment;
 use crate::emit::is_line_terminator;
@@ -56,9 +57,11 @@ impl CommentAnchors {
     }
     // whether the first statement, with the header comments, was removed
     let orphaned_header_start = self.first_statement_start.filter(|start| {
+      // ignoring the statements transforms inserted, which have no span
       program
         .body
-        .first()
+        .iter()
+        .find(|stmt| stmt.span() != oxc::span::SPAN)
         .is_none_or(|first| first.span().start != *start)
     });
 
@@ -80,7 +83,82 @@ impl CommentAnchors {
         mark_preserved_when_orphaned(comment);
       }
     }
+
+    move_header_above_inserted_statements(program, orphaned_header_start);
   }
+}
+
+/// Moves the file's header comments above the helpers inlined at the start
+/// of the program (ex. the legacy decorator helpers), so a license header
+/// stays at the top of the file, after any directives.
+///
+/// The header is the comments before the first statement up to the last
+/// one that is legal, belonged to a removed first statement, or is followed
+/// by a blank line. The others document the statement and stay with it.
+fn move_header_above_inserted_statements(
+  program: &mut Program<'_>,
+  orphaned_header_start: Option<u32>,
+) {
+  // the inlined helpers have no span. Like swc, other inserted statements
+  // (ex. the JSX runtime's import) stay above the header.
+  let inserted_count = program
+    .body
+    .iter()
+    .take_while(|stmt| {
+      stmt.span() == oxc::span::SPAN
+        && matches!(stmt, Statement::FunctionDeclaration(_))
+    })
+    .count();
+  if inserted_count == 0 {
+    return;
+  }
+  let Some(next_start) =
+    program.body.get(inserted_count).map(|s| s.span().start)
+  else {
+    return;
+  };
+  let source_text = program.source_text;
+  let candidates = program
+    .comments
+    .iter()
+    .enumerate()
+    .filter(|(_, comment)| {
+      comment.is_leading()
+        && !comment.is_annotation()
+        && comment.span.end <= next_start
+        && (comment.attached_to == next_start
+          || Some(comment.attached_to) == orphaned_header_start)
+    })
+    .map(|(index, _)| index)
+    .collect::<Vec<_>>();
+  let ends_header = |position: usize| {
+    let comment = &program.comments[candidates[position]];
+    let following_start = candidates
+      .get(position + 1)
+      .map_or(next_start, |&index| program.comments[index].span.start);
+    comment.is_legal()
+      || comment.attached_to != next_start
+      || source_text
+        .get(comment.span.end as usize..following_start as usize)
+        .is_some_and(has_blank_line)
+  };
+  let Some(last) = (0..candidates.len()).rev().find(|&i| ends_header(i)) else {
+    return;
+  };
+  let header = &candidates[..=last];
+  let anchor = program.comments[header[0]].span.start;
+  for &index in header {
+    program.comments[index].attached_to = anchor;
+  }
+  // An empty span has no source mapping, so this only prints the header
+  // before the first inserted statement.
+  *program.body[0].span_mut() = oxc::span::Span::empty(anchor);
+}
+
+/// Whether the text between two comments, or a comment and its statement,
+/// contains an empty line.
+fn has_blank_line(text: &str) -> bool {
+  line_starts(text).len() > 2 && text.chars().all(char::is_whitespace)
 }
 
 fn mark_preserved_when_orphaned(comment: &mut Comment) {
