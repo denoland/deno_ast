@@ -364,7 +364,7 @@ impl<'a> CjsScriptExports<'a> {
           };
           let is_type = import_equals.import_kind.is_type();
           let name = import_equals.id.name;
-          new_stmts.push(Statement::TSImportEqualsDeclaration(import_equals));
+          new_stmts.push(self.require_import_equals_to_const(import_equals));
           if !is_type {
             // exports.name = name;
             let exports_member = Expression::new_static_member_expression(
@@ -390,11 +390,69 @@ impl<'a> CjsScriptExports<'a> {
             ));
           }
         }
+        Statement::TSImportEqualsDeclaration(import_equals) => {
+          new_stmts.push(self.require_import_equals_to_const(import_equals));
+        }
         stmt => new_stmts.push(stmt),
       }
     }
     *stmts = new_stmts;
     program.source_type = program.source_type.with_script(true);
+  }
+
+  /// Converts `import x = require("mod")` to `const x = require("mod")`.
+  ///
+  /// oxc's transformer removes an `import x = require()` whose binding is
+  /// unused, like tsc, but swc kept it so the required module's side effects
+  /// run, which CommonJS code in Deno relies on. Type-only imports and
+  /// entity name aliases (`import x = A.B`) are left to the transformer.
+  fn require_import_equals_to_const(
+    &self,
+    import_equals: oxc::allocator::Box<'a, TSImportEqualsDeclaration<'a>>,
+  ) -> Statement<'a> {
+    if import_equals.import_kind.is_type()
+      || !matches!(
+        import_equals.module_reference,
+        TSModuleReference::ExternalModuleReference(_)
+      )
+    {
+      return Statement::TSImportEqualsDeclaration(import_equals);
+    }
+    let import_equals = import_equals.unbox();
+    let TSModuleReference::ExternalModuleReference(reference) =
+      import_equals.module_reference
+    else {
+      unreachable!()
+    };
+    let specifier = reference.unbox().expression;
+    let require = Expression::new_call_expression(
+      SPAN,
+      Expression::new_identifier(SPAN, "require", &self.ast),
+      None,
+      [Argument::StringLiteral(oxc::allocator::Box::new_in(
+        specifier, &self.ast,
+      ))],
+      false,
+      &self.ast,
+    );
+    let declarator = VariableDeclarator::new(
+      SPAN,
+      BindingPattern::BindingIdentifier(oxc::allocator::Box::new_in(
+        import_equals.id,
+        &self.ast,
+      )),
+      None,
+      Some(require),
+      false,
+      &self.ast,
+    );
+    Statement::from(Declaration::new_variable_declaration(
+      import_equals.span,
+      VariableDeclarationKind::Const,
+      [declarator],
+      false,
+      &self.ast,
+    ))
   }
 }
 

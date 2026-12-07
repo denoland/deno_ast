@@ -1579,6 +1579,42 @@ function App() {
   }
 
   #[test]
+  fn test_transpile_cjs_keeps_unused_import_equals_require() {
+    // swc kept an unused `import x = require()` in CommonJS so the required
+    // module's side effects run, which Deno relies on
+    let source = r#"import used = require("./used.js");
+// side effects
+import unused = require("./unused.js");
+import type types = require("./types.js");
+import alias = used.member;
+console.log(used);
+"#;
+    for (specifier, module_kind) in [
+      ("file:///mod.cts", None),
+      ("file:///mod.ts", Some(ModuleKind::Cjs)),
+    ] {
+      with_parsed_program(specifier, source, |allocator, parsed| {
+        let code = transpile_parsed(
+          allocator,
+          &mut parsed.unwrap(),
+          module_kind,
+          &Default::default(),
+        )
+        .unwrap();
+        assert_eq!(
+          code,
+          r#"const used = require("./used.js");
+// side effects
+const unused = require("./unused.js");
+console.log(used);
+"#,
+          "{specifier}"
+        );
+      });
+    }
+  }
+
+  #[test]
   fn test_transpile_jsx_import_source_cjs_with_ts_export_equals() {
     let specifier = ModuleSpecifier::parse("file:///mod.tsx").unwrap();
     let source = r#"
