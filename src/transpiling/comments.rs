@@ -24,6 +24,7 @@ use oxc::ast_visit::walk;
 use oxc::span::GetSpan;
 use oxc::span::GetSpanMut;
 
+use crate::emit::InlineComment;
 use crate::emit::TrailingComment;
 use crate::emit::is_line_terminator;
 use crate::emit::line_starts;
@@ -216,42 +217,67 @@ impl<'a> Visit<'a> for AnchorCollector {
   }
 }
 
-/// Collects the comments that end a source line after code, like
-/// `const a = 1; // one`.
+/// Collects the comments oxc's codegen doesn't print, but swc did:
+/// - Comments that end a source line after code, like `const a = 1; // one`.
+///   They are appended to the generated line holding the last code from
+///   their source line.
+/// - Other comments inside a line (ex. before a call argument or array
+///   element, or `a /*: T */`). They are inserted next to the code they're
+///   attached to, unless codegen printed them.
 ///
-/// oxc's codegen doesn't print trailing comments, but swc did. They are
-/// appended to the generated line holding the last code from their source
-/// line, using the source map, which keeps them next to that code and doesn't
-/// move any mapped position.
-pub(super) fn collect_trailing_comments<'a>(
+/// Both are placed using the source map (see `emit_with_trailing_comments`).
+pub(super) fn collect_comments_to_reinsert<'a>(
   program: &Program<'a>,
-) -> Vec<TrailingComment<'a>> {
+) -> (Vec<TrailingComment<'a>>, Vec<InlineComment<'a>>) {
   let source_text = program.source_text;
-  let candidates = program
-    .comments
-    .iter()
-    .filter(|comment| !comment.is_leading() && !comment.is_annotation())
-    .filter_map(|comment| {
-      let text = comment.span.source_text(source_text);
-      let start = comment.span.start as usize;
-      let end = comment.span.end as usize;
-      let line_start = source_text[..start]
-        .rfind(is_line_terminator)
-        .map_or(0, |i| {
-          i + source_text[i..].chars().next().unwrap().len_utf8()
-        });
-      let line_end = source_text[end..]
-        .find(is_line_terminator)
-        .map_or(source_text.len(), |i| end + i);
-      // after code and the last thing on its line
-      (!text.contains(is_line_terminator)
-        && !source_text[line_start..start].trim().is_empty()
-        && source_text[end..line_end].trim().is_empty())
-      .then_some((comment.span, text))
-    })
-    .collect::<Vec<_>>();
-  if candidates.is_empty() {
-    return Vec::new();
+  let mut trailing = Vec::new();
+  let mut inline = Vec::new();
+  for comment in program.comments.iter() {
+    // Codegen prints these in a canonical form, and legal comments (also the
+    // ones `prepare_comments` marked) before the next statement when it
+    // doesn't print them where they are.
+    if comment.is_pure() || comment.is_no_side_effects() || comment.is_legal() {
+      continue;
+    }
+    let text = comment.span.source_text(source_text);
+    if !text.starts_with("//") && !text.starts_with("/*") {
+      // an HTML-like comment
+      continue;
+    }
+    if comment.is_leading() {
+      inline.push(InlineComment {
+        start: comment.span.start,
+        text,
+        leading_anchor: Some(comment.attached_to),
+      });
+      continue;
+    }
+    let start = comment.span.start as usize;
+    let end = comment.span.end as usize;
+    let line_start = source_text[..start]
+      .rfind(is_line_terminator)
+      .map_or(0, |i| {
+        i + source_text[i..].chars().next().unwrap().len_utf8()
+      });
+    let line_end = source_text[end..]
+      .find(is_line_terminator)
+      .map_or(source_text.len(), |i| end + i);
+    // after code and the last thing on its line
+    if !text.contains(is_line_terminator)
+      && !source_text[line_start..start].trim().is_empty()
+      && source_text[end..line_end].trim().is_empty()
+    {
+      trailing.push((comment.span, text));
+    } else {
+      inline.push(InlineComment {
+        start: comment.span.start,
+        text,
+        leading_anchor: None,
+      });
+    }
+  }
+  if trailing.is_empty() && inline.is_empty() {
+    return (Vec::new(), Vec::new());
   }
 
   let mut finder = TextSpanningNodes {
@@ -261,11 +287,11 @@ pub(super) fn collect_trailing_comments<'a>(
   finder.visit_program(program);
   // Generated lines may end in JSX text, where a comment would be text.
   if finder.has_jsx {
-    return Vec::new();
+    return (Vec::new(), Vec::new());
   }
 
   let line_starts = line_starts(source_text);
-  candidates
+  let trailing = trailing
     .into_iter()
     // a comment in a multi-line template's `${}` would end up in its text
     .filter(|(span, _)| {
@@ -279,7 +305,8 @@ pub(super) fn collect_trailing_comments<'a>(
         - 1) as u32,
       text,
     })
-    .collect()
+    .collect();
+  (trailing, inline)
 }
 
 struct TextSpanningNodes {

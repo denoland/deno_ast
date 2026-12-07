@@ -378,14 +378,12 @@ impl<'a> ParsedSource<'a> {
       import_to_var.visit_program(&mut self.program);
     }
 
-    let trailing_comments = match comment_anchors {
+    let (trailing_comments, inline_comments) = match comment_anchors {
       Some(comment_anchors) => {
-        let trailing_comments =
-          comments::collect_trailing_comments(&self.program);
         comment_anchors.prepare_comments(&mut self.program);
-        trailing_comments
+        comments::collect_comments_to_reinsert(&self.program)
       }
-      None => Vec::new(),
+      None => (Vec::new(), Vec::new()),
     };
 
     // Emit
@@ -396,6 +394,7 @@ impl<'a> ParsedSource<'a> {
       file_name,
       emit_options,
       &trailing_comments,
+      &inline_comments,
     )?)
   }
 }
@@ -2618,6 +2617,127 @@ function f() {
       .unwrap(),
       "const a = 1;\nfunction f() {\n  return a;\n}\nexport {};\n"
     );
+  }
+
+  #[test]
+  fn test_transpile_inline_comments() {
+    let source = r#"function send(
+  // deno-lint-ignore no-explicit-any
+  { request }: Context<any>,
+  path /*: string */,
+) {}
+const arr = [
+  1,
+  // two
+  2,
+  /* three */ 3,
+];
+cmd
+  // the option
+  .option("-a")
+  /* another */
+  ?.option("-b");
+const v =
+  // the value
+  (x as number) * 2;
+function f(a: number) {
+  return (
+    // not after `return`, where a line break would end the statement
+    a
+  );
+}
+"#;
+    let code =
+      transpile_with_options("file:///mod.ts", source, &Default::default())
+        .unwrap();
+    assert_eq!(
+      code,
+      r#"function send(
+  // deno-lint-ignore no-explicit-any
+  { request }, path /*: string */) {}
+const arr = [
+  1,
+  // two
+  2,
+  /* three */ 3
+];
+cmd
+  // the option
+  .option("-a") /* another */ ?.option("-b");
+const v = 
+  // the value
+  x * 2;
+function f(a) {
+  return a;
+}
+"#
+    );
+
+    // the source map points at the same code
+    let with_map = transpile_with_emit_options(
+      "file:///mod.ts",
+      source,
+      &Default::default(),
+      &EmitOptions::default(),
+    )
+    .unwrap();
+    let (map_code, map) = split_inline_source_map(&with_map);
+    assert_eq!(map_code, code);
+    let map_json = map.to_string();
+    let map = oxc_sourcemap::SourceMap::from_json_string(&map_json).unwrap();
+    let code_lines = code.lines().collect::<Vec<_>>();
+    let source_lines = source.lines().collect::<Vec<_>>();
+    let mut checked = 0;
+    for token in map.get_tokens() {
+      let generated = &code_lines[token.get_dst_line() as usize]
+        [token.get_dst_col() as usize..];
+      let original = &source_lines[token.get_src_line() as usize]
+        [token.get_src_col() as usize..];
+      for name in ["request", "path", "option", "cmd", "x", "a", "2", "3"] {
+        if original.starts_with(name) {
+          assert!(generated.starts_with(name), "{generated:?} <- {original:?}");
+          checked += 1;
+        }
+      }
+    }
+    assert!(checked >= 10, "{checked}");
+
+    // and comments can still be removed
+    assert!(
+      !transpile_with_emit_options(
+        "file:///mod.ts",
+        source,
+        &Default::default(),
+        &EmitOptions {
+          source_map: SourceMapOption::None,
+          remove_comments: true,
+          ..Default::default()
+        },
+      )
+      .unwrap()
+      .contains("/*")
+    );
+  }
+
+  #[test]
+  fn test_transpile_inline_comments_moved_code() {
+    // a class field initializer moved to the constructor keeps its mapping,
+    // which mustn't place the next field's comment there
+    let code = transpile_with_options(
+      "file:///mod.ts",
+      r#"class A {
+  constructor(private p: number) {}
+  /** done? */
+  private d: boolean = false
+  /** check */
+  private c = 1
+}
+"#,
+      &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(code.matches("/** check */").count(), 1, "{code}");
+    assert!(!code.contains("false /**"), "{code}");
   }
 
   #[test]
