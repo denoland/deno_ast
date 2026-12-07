@@ -46,6 +46,7 @@ pub(crate) struct ParseDiagnosticInner {
   pub message: String,
   pub code: OxcCode,
   pub source: SourceTextInfo,
+  pub fatal: bool,
 }
 
 impl Eq for ParseDiagnostic {}
@@ -91,9 +92,17 @@ impl ParseDiagnostic {
   }
 
   /// Whether this diagnostic is considered fatal for transpilation.
+  ///
+  /// Non-fatal diagnostics are errors that don't prevent emitting code, like
+  /// swc's recoverable errors (ex. a top-level `return` in TypeScript).
   pub fn is_fatal(&self) -> bool {
-    // All parse errors are considered fatal
-    true
+    self.0.fatal
+  }
+
+  /// Marks the diagnostic as not preventing transpilation.
+  pub(crate) fn into_non_fatal(mut self) -> Self {
+    self.0.fatal = false;
+    self
   }
 
   /// 1-indexed display position the diagnostic occurred at.
@@ -122,6 +131,7 @@ impl ParseDiagnostic {
       message: err.message.to_string(),
       code: err.code.clone(),
       source,
+      fatal: true,
     }))
   }
 
@@ -137,6 +147,7 @@ impl ParseDiagnostic {
       message,
       code: OxcCode::default(),
       source,
+      fatal: true,
     }))
   }
 }

@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use oxc::allocator::Allocator;
+use oxc::diagnostics::OxcDiagnostic;
 use oxc::parser::{ParseOptions, Parser};
 use oxc::span::SourceType;
 
@@ -88,37 +89,74 @@ fn parse<'a>(
 
   let parse_options = ParseOptions {
     parse_regular_expression: false,
+    // like swc, allow a top-level `return` in JavaScript (ex. CommonJS)
+    allow_return_outside_function: !source_type.is_typescript(),
     ..Default::default()
   };
 
   // Allocate source text in the arena so it lives for 'a
   let source_in_arena = allocator.alloc_str(source.as_ref());
 
-  let parser = Parser::new(allocator, source_in_arena, source_type)
-    .with_options(parse_options);
-  // oxc only collects tokens when the parser is configured with the tokens config.
-  let ret = if params.capture_tokens {
-    parser
-      .with_config(oxc::parser::config::TokensParserConfig)
-      .parse()
-  } else {
-    parser.parse()
+  let parse_text = |text: &'a str, source_type: SourceType| {
+    let parser =
+      Parser::new(allocator, text, source_type).with_options(parse_options);
+    // oxc only collects tokens when the parser is configured with the tokens config.
+    if params.capture_tokens {
+      parser
+        .with_config(oxc::parser::config::TokensParserConfig)
+        .parse()
+    } else {
+      parser.parse()
+    }
   };
+  let run_parser = |source_type: SourceType| {
+    parse_recovering_unterminated_strings(allocator, source_in_arena, |text| {
+      parse_text(text, source_type)
+    })
+  };
+  let (mut ret, mut recovered) = run_parser(source_type);
+
+  // An ambiguous source without `import`/`export` resolves to a script, but
+  // some syntax is only valid in a module without making the source one in
+  // oxc (ex. a top-level `for await`). swc accepted these, so when the source
+  // only fails as a script, parse it as a module instead.
+  if source_type.is_unambiguous()
+    && ret.program.source_type.is_script()
+    && (ret.fatal_error || !ret.diagnostics.is_empty())
+  {
+    let (module_ret, module_recovered) =
+      run_parser(source_type.with_module(true));
+    let score = |ret: &oxc::parser::ParserReturn, recovered: &[_]| {
+      (ret.fatal_error, ret.diagnostics.len() + recovered.len())
+    };
+    if score(&module_ret, &module_recovered) < score(&ret, &recovered) {
+      (ret, recovered) = (module_ret, module_recovered);
+    }
+  }
+
+  let source_text_info = || SourceTextInfo::new(source.clone());
 
   // Check for fatal parse errors
   if ret.fatal_error {
-    let source_text_info = SourceTextInfo::new(source.clone());
-    if let Some(error) = ret.diagnostics.into_iter().next() {
+    // a later error after recovering from an unterminated string; report the
+    // first error, like swc
+    let first_error = recovered.into_iter().next().or_else(|| {
+      ret
+        .diagnostics
+        .into_iter()
+        .find(|d| !is_ignored_diagnostic(d))
+    });
+    if let Some(error) = first_error {
       return Err(ParseDiagnostic::from_oxc_diagnostic(
         error,
         &specifier,
-        source_text_info,
+        source_text_info(),
       ));
     }
     return Err(ParseDiagnostic::from_message(
       "Parser panicked".to_string(),
       &specifier,
-      SourceTextInfo::new(source.clone()),
+      source_text_info(),
       oxc::span::Span::new(0, 0),
     ));
   }
@@ -131,7 +169,6 @@ fn parse<'a>(
     && let Some(unparsed_start) =
       unparsed_source_start(&ret.program, source_in_arena)
   {
-    let source_text_info = SourceTextInfo::new(source.clone());
     let mut diagnostics = ret.diagnostics.into_iter().collect::<Vec<_>>();
     let index = diagnostics
       .iter()
@@ -144,45 +181,53 @@ fn parse<'a>(
     return Err(ParseDiagnostic::from_oxc_diagnostic(
       diagnostics.swap_remove(index),
       &specifier,
-      source_text_info,
+      source_text_info(),
     ));
   }
 
   // A script (e.g. a CommonJS module) cannot use `import`/`export` statements.
   // OXC parses these without erroring but records `has_module_syntax`, so
   // surface the error here rather than silently accepting the module syntax.
-  if source_type.is_script() && ret.module_record.has_module_syntax {
-    let span = first_module_decl_span(&ret.program)
-      .unwrap_or_else(|| oxc::span::Span::new(0, 0));
+  // `import.meta` also counts as module syntax, but oxc reports it itself.
+  if source_type.is_script()
+    && ret.module_record.has_module_syntax
+    && let Some(span) = first_module_decl_span(&ret.program)
+  {
     return Err(ParseDiagnostic::from_message(
       "'import', and 'export' cannot be used outside of module code"
         .to_string(),
       &specifier,
-      SourceTextInfo::new(source.clone()),
+      source_text_info(),
       span,
     ));
   }
 
-  // Collect non-fatal diagnostics
-  let diagnostics = if ret.diagnostics.is_empty() {
-    ParseDiagnostics::default()
-  } else {
-    let source_text_info = SourceTextInfo::new(source.clone());
-    let diags = ret
-      .diagnostics
-      .into_iter()
-      .map(|err| {
-        ParseDiagnostic::from_oxc_diagnostic(
-          err,
-          &specifier,
-          source_text_info.clone(),
-        )
-      })
-      .collect();
-    ParseDiagnostics {
-      diagnostics: diags,
-      script_module_diagnostics: Vec::new(),
-    }
+  let mut diagnostics = Vec::new();
+  if !recovered.is_empty() || !ret.diagnostics.is_empty() {
+    let source_text_info = source_text_info();
+    diagnostics.extend(
+      recovered
+        .into_iter()
+        .chain(ret.diagnostics)
+        .filter(|err| !is_ignored_diagnostic(err))
+        .map(|err| {
+          let fatal = !is_non_fatal_diagnostic(&err);
+          let diagnostic = ParseDiagnostic::from_oxc_diagnostic(
+            err,
+            &specifier,
+            source_text_info.clone(),
+          );
+          if fatal {
+            diagnostic
+          } else {
+            diagnostic.into_non_fatal()
+          }
+        }),
+    );
+  }
+  let diagnostics = ParseDiagnostics {
+    diagnostics,
+    script_module_diagnostics: Vec::new(),
   };
 
   // Run semantic analysis to assign scope-aware symbol/reference ids. This is
@@ -247,6 +292,129 @@ fn first_module_decl_span(
     .find_map(|stmt| stmt.as_module_declaration().map(GetSpan::span))
 }
 
+/// The most unterminated strings to recover from in one source.
+const MAX_UNTERMINATED_STRING_RECOVERIES: usize = 16;
+
+/// Parses `text`, recovering from unterminated string literals like swc did.
+///
+/// swc ended an unterminated string at the end of its line, reported an error
+/// and kept parsing, so tools like `deno lint` could report it alongside other
+/// diagnostics. oxc stops at the first one. To recover, the string's last
+/// character is overwritten with its quote (padded with spaces when the
+/// character is wider) and the text is reparsed. This keeps every byte offset
+/// and line the same, so spans still point into the original text. Only the
+/// recovered string's value differs, and the error is reported as fatal, so
+/// the source can't be emitted.
+///
+/// Returns the parse of the patched text, with the unterminated string errors
+/// it recovered from.
+fn parse_recovering_unterminated_strings<'a>(
+  allocator: &'a Allocator,
+  text: &'a str,
+  parse: impl Fn(&'a str) -> oxc::parser::ParserReturn<'a>,
+) -> (oxc::parser::ParserReturn<'a>, Vec<OxcDiagnostic>) {
+  let mut text = text;
+  let mut recovered = Vec::new();
+  let mut recovered_quotes = Vec::new();
+  loop {
+    let ret = parse(text);
+    if !ret.fatal_error || recovered.len() >= MAX_UNTERMINATED_STRING_RECOVERIES
+    {
+      return (ret, recovered);
+    }
+    let Some((quote_offset, line_break_offset)) = ret
+      .diagnostics
+      .iter()
+      .find_map(|d| unterminated_string_at_line_break(d, text))
+      // the patch didn't terminate it (ex. the new quote was escaped)
+      .filter(|(quote_offset, _)| !recovered_quotes.contains(quote_offset))
+    else {
+      return (ret, recovered);
+    };
+    let Some((last_char_offset, last_char)) = text
+      [quote_offset + 1..line_break_offset]
+      .char_indices()
+      .next_back()
+    else {
+      // an empty unterminated string has no character to overwrite
+      return (ret, recovered);
+    };
+    let last_char_offset = quote_offset + 1 + last_char_offset;
+    // blank out backslashes that would escape the new quote
+    let mut patch_start = last_char_offset;
+    while patch_start > quote_offset + 1
+      && text.as_bytes()[patch_start - 1] == b'\\'
+    {
+      patch_start -= 1;
+    }
+    let mut patched = String::with_capacity(text.len());
+    patched.push_str(&text[..patch_start]);
+    patched.extend(std::iter::repeat_n(' ', last_char_offset - patch_start));
+    patched.push_str(&text[quote_offset..quote_offset + 1]);
+    patched.extend(std::iter::repeat_n(' ', last_char.len_utf8() - 1));
+    patched.push_str(&text[last_char_offset + last_char.len_utf8()..]);
+    text = allocator.alloc_str(&patched);
+    recovered_quotes.push(quote_offset);
+    // like swc, point at the string without the line break
+    let span =
+      oxc::span::Span::new(quote_offset as u32, line_break_offset as u32);
+    recovered
+      .push(OxcDiagnostic::error("Unterminated string").with_label(span));
+  }
+}
+
+/// If the diagnostic is for a string literal that a line break left
+/// unterminated, returns the offsets of its opening quote and the line break.
+fn unterminated_string_at_line_break(
+  diagnostic: &OxcDiagnostic,
+  text: &str,
+) -> Option<(usize, usize)> {
+  if diagnostic.message != "Unterminated string" {
+    return None;
+  }
+  let label = diagnostic.labels.first()?;
+  let bytes = text.as_bytes();
+  let quote_offset = label.offset() as usize;
+  let line_break_offset =
+    (label.offset() as usize + label.len() as usize).checked_sub(1)?;
+  (matches!(bytes.get(quote_offset), Some(b'"' | b'\''))
+    && matches!(bytes.get(line_break_offset), Some(b'\n' | b'\r')))
+  .then_some((quote_offset, line_break_offset))
+}
+
+/// Diagnostics oxc reports that swc didn't, and that don't affect emit.
+fn is_ignored_diagnostic(diagnostic: &OxcDiagnostic) -> bool {
+  diagnostic.code.scope.as_deref() == Some("TS")
+    && matches!(
+      diagnostic.code.number.as_deref(),
+      // Statements are not allowed in ambient contexts.
+      Some("1036")
+      // Initializers are not allowed in ambient contexts.
+        | Some("1039")
+        // 'using' declarations are not allowed in ambient contexts.
+        | Some("1545")
+        // 'await using' declarations are not allowed in ambient contexts.
+        | Some("1546")
+    )
+}
+
+/// Errors swc recovered from that don't prevent transpiling.
+fn is_non_fatal_diagnostic(diagnostic: &OxcDiagnostic) -> bool {
+  if diagnostic.code.scope.as_deref() == Some("TS") {
+    matches!(
+      diagnostic.code.number.as_deref(),
+      // A 'return' statement can only be used within a function body.
+      Some("1108")
+      // An implementation cannot be declared in ambient contexts.
+        | Some("1183")
+    )
+  } else {
+    // `import.meta` in a script. It may still work at runtime (ex. in Deno's
+    // CommonJS).
+    diagnostic.message == "Unexpected import.meta expression"
+  }
+}
+
 /// Gets the default `SourceType` used by `deno_ast` for the provided media type.
 pub fn get_source_type(media_type: MediaType) -> SourceType {
   match media_type {
@@ -255,11 +423,14 @@ pub fn get_source_type(media_type: MediaType) -> SourceType {
     MediaType::Dts | MediaType::Dmts | MediaType::Dcts => {
       SourceType::ts().with_typescript_definition(true)
     }
-    MediaType::Jsx => SourceType::jsx(),
-    MediaType::JavaScript => SourceType::unambiguous(),
+    // `.jsx` files may be scripts, like `.js` files
+    MediaType::Jsx => SourceType::unambiguous().with_jsx(true),
     MediaType::Mjs => SourceType::mjs(),
     MediaType::Cjs => SourceType::cjs(),
-    MediaType::Json
+    // like swc, treat anything else (ex. an extensionless file) as JavaScript
+    // that may be a script or a module
+    MediaType::JavaScript
+    | MediaType::Json
     | MediaType::Jsonc
     | MediaType::Json5
     | MediaType::Markdown
@@ -268,7 +439,7 @@ pub fn get_source_type(media_type: MediaType) -> SourceType {
     | MediaType::Css
     | MediaType::Sql
     | MediaType::Html
-    | MediaType::Unknown => SourceType::mjs(),
+    | MediaType::Unknown => SourceType::unambiguous(),
   }
 }
 

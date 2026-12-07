@@ -315,13 +315,16 @@ impl<'a> ParsedSource<'a> {
       .with_check_syntax_error(true)
       .with_enum_eval(true)
       .build(&self.program);
-    if semantic_ret.diagnostics.has_errors() {
+    let semantic_errors = semantic_ret
+      .diagnostics
+      .into_iter()
+      .filter(is_fatal_semantic_error)
+      .collect::<Vec<_>>();
+    if !semantic_errors.is_empty() {
       let text_info = self.text_info_lazy().clone();
       return Err(TranspileError::ParseErrors(ParseDiagnosticsError(
-        semantic_ret
-          .diagnostics
+        semantic_errors
           .into_iter()
-          .filter(|err| err.severity == oxc::diagnostics::Severity::Error)
           .map(|err| {
             ParseDiagnostic::from_oxc_diagnostic(
               err,
@@ -333,6 +336,7 @@ impl<'a> ParsedSource<'a> {
       )));
     }
     let scoping = semantic_ret.semantic.into_scoping();
+    set_source_type_for_module_kind(&mut self.program, module_kind);
 
     // Run OXC transformer (TS strip, JSX, decorators, etc.)
     let transformer = Transformer::new(
@@ -598,6 +602,7 @@ pub fn transform_program<'a>(
   // Run semantic analysis
   let semantic_ret = SemanticBuilder::new().with_enum_eval(true).build(program);
   let scoping = semantic_ret.semantic.into_scoping();
+  set_source_type_for_module_kind(program, module_kind);
 
   // Run transformer
   let transformer = Transformer::new(
@@ -612,6 +617,30 @@ pub fn transform_program<'a>(
     .map_err(TransformProgramError::Transform)?;
 
   Ok(())
+}
+
+/// The transformer inserts `import`s (ex. of the JSX runtime) into modules and
+/// `require`s into scripts. A source that parsed as a script is still emitted
+/// as ESM unless it's transpiled as CommonJS, so make it a module for the
+/// transformer, like swc did. This must happen after the semantic checks so
+/// script-only syntax isn't rejected.
+fn set_source_type_for_module_kind(
+  program: &mut Program<'_>,
+  module_kind: ModuleKind,
+) {
+  if module_kind.is_esm() && program.source_type.is_script() {
+    program.source_type = program.source_type.with_module(true);
+  }
+}
+
+/// Whether an error from oxc's semantic checks should prevent transpiling.
+fn is_fatal_semantic_error(err: &oxc::diagnostics::OxcDiagnostic) -> bool {
+  err.severity == oxc::diagnostics::Severity::Error
+    // swc didn't check for redeclarations (ex. `export const a = 1;
+    // export function a() {}`) and transpiled them, leaving the error to the
+    // type checker or the runtime.
+    && !(err.message.starts_with("Identifier `")
+      && err.message.ends_with("` has already been declared"))
 }
 
 fn ensure_no_transform_errors(
@@ -1540,6 +1569,309 @@ class A { @logged m() { return 1; } }
       },
     )
     .unwrap();
+  }
+
+  /// Parses `source` as a program, with the media type taken from
+  /// `specifier`, and calls `f` with the result.
+  fn with_parsed_program<R>(
+    specifier: &str,
+    source: &str,
+    f: impl for<'a> FnOnce(
+      &'a Allocator,
+      Result<ParsedSource<'a>, ParseDiagnostic>,
+    ) -> R,
+  ) -> R {
+    let specifier = ModuleSpecifier::parse(specifier).unwrap();
+    let allocator = Allocator::default();
+    let parsed = parse_program(
+      &allocator,
+      ParseParams {
+        media_type: MediaType::from_specifier(&specifier),
+        specifier,
+        text: source.into(),
+        capture_tokens: false,
+        maybe_source_type: None,
+        scope_analysis: false,
+      },
+    );
+    f(&allocator, parsed)
+  }
+
+  fn transpile_parsed<'a>(
+    allocator: &'a Allocator,
+    parsed: &mut ParsedSource<'a>,
+    module_kind: Option<ModuleKind>,
+    options: &TranspileOptions,
+  ) -> Result<String, TranspileError> {
+    Ok(
+      parsed
+        .transpile(
+          allocator,
+          options,
+          &TranspileModuleOptions { module_kind },
+          &EmitOptions {
+            source_map: SourceMapOption::None,
+            ..Default::default()
+          },
+        )?
+        .text,
+    )
+  }
+
+  #[test]
+  fn test_transpile_top_level_for_await_without_module_syntax() {
+    // swc accepted a top-level `for await` in a source without
+    // `import`/`export`; oxc only allows it in a module
+    for specifier in ["file:///mod.ts", "file:///mod.js", "file:///mod.tsx"] {
+      let code = transpile_with_options(
+        specifier,
+        "for await (const x of [1]) {\n  console.log(x);\n}\n",
+        &Default::default(),
+      )
+      .unwrap();
+      assert_eq!(
+        code, "for await (const x of [1]) {\n  console.log(x);\n}\n",
+        "{specifier}"
+      );
+    }
+  }
+
+  #[test]
+  fn test_parse_jsx_and_extensionless_as_scripts() {
+    // `.jsx` and extensionless files may be scripts, like `.js` files, so
+    // script-only syntax is allowed
+    for specifier in ["file:///mod.jsx", "file:///bin/cli", "file:///mod.js"] {
+      with_parsed_program(
+        specifier,
+        "#!/usr/bin/env node\nwith ({ a: 1 }) {\n  console.log(a);\n}\n",
+        |allocator, parsed| {
+          let mut parsed = parsed.unwrap();
+          assert!(parsed.is_script(), "{specifier}");
+          assert!(parsed.diagnostics().is_empty(), "{specifier}");
+          transpile_parsed(allocator, &mut parsed, None, &Default::default())
+            .unwrap();
+        },
+      );
+    }
+    // but they're still modules when they have module syntax
+    with_parsed_program(
+      "file:///mod.jsx",
+      "export const a = <div />;",
+      |_, parsed| assert!(parsed.unwrap().is_module()),
+    );
+  }
+
+  #[test]
+  fn test_transpile_jsx_script_runtime_import_follows_module_kind() {
+    let options = TranspileOptions {
+      jsx: Some(JsxRuntime::Automatic(JsxAutomaticOptions {
+        development: false,
+        import_source: Some("react".to_string()),
+      })),
+      ..Default::default()
+    };
+    let source = "const el = <div />;\nconsole.log(el);\n";
+    with_parsed_program("file:///mod.jsx", source, |allocator, parsed| {
+      let mut parsed = parsed.unwrap();
+      assert!(parsed.is_script());
+      let code =
+        transpile_parsed(allocator, &mut parsed, None, &options).unwrap();
+      assert!(
+        code
+          .starts_with("import { jsx as _jsx } from \"react/jsx-runtime\";\n"),
+        "{code}"
+      );
+    });
+    // a `.jsx` file in a CommonJS package
+    with_parsed_program("file:///mod.jsx", source, |allocator, parsed| {
+      let code = transpile_parsed(
+        allocator,
+        &mut parsed.unwrap(),
+        Some(ModuleKind::Cjs),
+        &options,
+      )
+      .unwrap();
+      assert!(
+        code.starts_with(
+          "var _reactJsxRuntime = require(\"react/jsx-runtime\");\n"
+        ),
+        "{code}"
+      );
+    });
+  }
+
+  #[test]
+  fn test_transpile_top_level_return() {
+    // JavaScript allows a top-level return (ex. in CommonJS), like swc
+    for specifier in ["file:///mod.js", "file:///mod.cjs", "file:///mod.jsx"] {
+      with_parsed_program(
+        specifier,
+        "if (true) return;\nmodule.exports = 1;\n",
+        |allocator, parsed| {
+          let mut parsed = parsed.unwrap();
+          assert!(parsed.diagnostics().is_empty(), "{specifier}");
+          transpile_parsed(allocator, &mut parsed, None, &Default::default())
+            .unwrap();
+        },
+      );
+    }
+    // TypeScript reports it without failing to transpile, like swc
+    with_parsed_program(
+      "file:///mod.ts",
+      "return 1;\n",
+      |allocator, parsed| {
+        let mut parsed = parsed.unwrap();
+        let diagnostics = parsed.diagnostics();
+        assert_eq!(diagnostics.len(), 1);
+        assert!(!diagnostics[0].is_fatal());
+        assert_eq!(
+          diagnostics[0].message(),
+          "A 'return' statement can only be used within a function body."
+        );
+        let code =
+          transpile_parsed(allocator, &mut parsed, None, &Default::default())
+            .unwrap();
+        assert_eq!(code, "return 1;\n");
+      },
+    );
+  }
+
+  #[test]
+  fn test_parse_recovers_from_unterminated_strings() {
+    // swc recovered from unterminated strings, so tools like `deno lint` can
+    // report them alongside other diagnostics, but transpiling fails
+    let source = concat!(
+      "const a = \"abc;\n",
+      "const b = 'é\n",
+      "const c = \"x\\\\\n",
+      "let d: number = 1 ?? 2 || 3;\n",
+      "export { a, b, c, d };\n",
+    );
+    with_parsed_program("file:///mod.ts", source, |allocator, parsed| {
+      let mut parsed = parsed.unwrap();
+      // every statement was parsed
+      assert_eq!(parsed.body().len(), 5);
+      let diagnostics = parsed
+        .diagnostics()
+        .iter()
+        .map(|d| (d.message().to_string(), d.display_position().line_number))
+        .collect::<Vec<_>>();
+      assert_eq!(
+        diagnostics,
+        vec![
+          ("Unterminated string".to_string(), 1),
+          ("Unterminated string".to_string(), 2),
+          ("Unterminated string".to_string(), 3),
+          (
+            "Logical expressions and coalesce expressions cannot be mixed"
+              .to_string(),
+            4
+          ),
+        ]
+      );
+      // the error points at the string, like swc
+      assert_eq!(
+        parsed.diagnostics()[0].to_string(),
+        [
+          "SyntaxError: Unterminated string",
+          "  |",
+          "1 | const a = \"abc;",
+          "  |           ~~~~~",
+          "    at file:///mod.ts:1:11",
+        ]
+        .join("\n")
+      );
+      let err =
+        transpile_parsed(allocator, &mut parsed, None, &Default::default())
+          .unwrap_err();
+      assert!(
+        err
+          .to_string()
+          .starts_with("SyntaxError: Unterminated string"),
+        "{err}"
+      );
+    });
+
+    // an error after the recovered string is still a parse error
+    with_parsed_program(
+      "file:///mod.ts",
+      "const a = \"abc;\nlet b = 1 + ;\n",
+      |_, parsed| {
+        let err = parsed.err().unwrap();
+        assert_eq!(err.message(), "Unterminated string");
+      },
+    );
+  }
+
+  #[test]
+  fn test_parse_dts_with_statements_has_no_diagnostics() {
+    // swc didn't report these, and JSR rejects any parse diagnostic
+    with_parsed_program(
+      "file:///mod.d.ts",
+      concat!(
+        "export const x: number = 1;\n",
+        "console.log(x);\n",
+        "using u = null;\n",
+        "declare const y: number = 2;\n",
+      ),
+      |_, parsed| {
+        let parsed = parsed.unwrap();
+        assert_eq!(parsed.diagnostics(), &Vec::new());
+      },
+    );
+    // swc reported implementations in ambient contexts, without failing to
+    // transpile
+    with_parsed_program(
+      "file:///mod.ts",
+      "declare namespace N { function f() { return 1; } }\nexport {};\n",
+      |allocator, parsed| {
+        let mut parsed = parsed.unwrap();
+        assert_eq!(parsed.diagnostics().len(), 1);
+        assert!(!parsed.diagnostics()[0].is_fatal());
+        transpile_parsed(allocator, &mut parsed, None, &Default::default())
+          .unwrap();
+      },
+    );
+  }
+
+  #[test]
+  fn test_transpile_redeclaration() {
+    // swc left redeclarations to the type checker or runtime
+    let code = transpile_with_options(
+      "file:///mod.ts",
+      "export const bar = 1;\nexport function bar() {}\n",
+      &Default::default(),
+    )
+    .unwrap();
+    assert_eq!(code, "export const bar = 1;\nexport function bar() {}\n");
+  }
+
+  #[test]
+  fn test_transpile_cjs_with_import_meta() {
+    with_parsed_program(
+      "file:///mod.cjs",
+      "console.log(import.meta.url);\nmodule.exports = 1;\n",
+      |allocator, parsed| {
+        let mut parsed = parsed.unwrap();
+        assert!(parsed.is_script());
+        assert_eq!(parsed.diagnostics().len(), 1);
+        assert!(!parsed.diagnostics()[0].is_fatal());
+        let code =
+          transpile_parsed(allocator, &mut parsed, None, &Default::default())
+            .unwrap();
+        assert_eq!(
+          code,
+          "console.log(import.meta.url);\nmodule.exports = 1;\n"
+        );
+      },
+    );
+    // `import`/`export` in a script is still an error
+    with_parsed_program("file:///mod.cjs", "export {};", |_, parsed| {
+      assert_eq!(
+        parsed.err().unwrap().message(),
+        "'import', and 'export' cannot be used outside of module code"
+      );
+    });
   }
 
   #[test]
