@@ -2137,6 +2137,37 @@ class A { @logged m() { return 1; } }
   }
 
   #[test]
+  fn test_parse_recovers_from_unterminated_string_at_eof() {
+    // swc recovered from a string left unterminated by the end of the text
+    // (ex. an import specifier being typed in the LSP), keeping the import
+    let source = "import x from \"npm:@scope/pkg@1/c";
+    with_parsed_program("file:///mod.ts", source, |allocator, parsed| {
+      let mut parsed = parsed.unwrap();
+      assert_eq!(parsed.body().len(), 1);
+      assert_eq!(
+        parsed.diagnostics()[0].to_string(),
+        [
+          "SyntaxError: Unterminated string",
+          "  |",
+          "1 | import x from \"npm:@scope/pkg@1/c",
+          "  |               ~~~~~~~~~~~~~~~~~~~",
+          "    at file:///mod.ts:1:15",
+        ]
+        .join("\n")
+      );
+      let err =
+        transpile_parsed(allocator, &mut parsed, None, &Default::default())
+          .unwrap_err();
+      assert!(
+        err
+          .to_string()
+          .starts_with("SyntaxError: Unterminated string"),
+        "{err}"
+      );
+    });
+  }
+
+  #[test]
   fn test_parse_dts_with_statements_has_no_diagnostics() {
     // swc didn't report these, and JSR rejects any parse diagnostic
     with_parsed_program(

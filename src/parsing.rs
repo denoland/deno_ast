@@ -399,9 +399,9 @@ const MAX_UNTERMINATED_STRING_RECOVERIES: usize = 16;
 
 /// Parses `text`, recovering from unterminated string literals like swc did.
 ///
-/// swc ended an unterminated string at the end of its line, reported an error
-/// and kept parsing, so tools like `deno lint` could report it alongside other
-/// diagnostics. oxc stops at the first one. To recover, the string's last
+/// swc ended an unterminated string at the end of its line (or of the text),
+/// reported an error and kept parsing, so tools like `deno lint` could report
+/// it alongside other diagnostics. oxc stops at the first one. To recover, the string's last
 /// character is overwritten with its quote (padded with spaces when the
 /// character is wider) and the text is reparsed. This keeps every byte offset
 /// and line the same, so spans still point into the original text. Only the
@@ -427,7 +427,7 @@ fn parse_recovering_unterminated_strings<'a>(
     let Some((quote_offset, line_break_offset)) = ret
       .diagnostics
       .iter()
-      .find_map(|d| unterminated_string_at_line_break(d, text))
+      .find_map(|d| unterminated_string_end(d, text))
       // the patch didn't terminate it (ex. the new quote was escaped)
       .filter(|(quote_offset, _)| !recovered_quotes.contains(quote_offset))
     else {
@@ -465,9 +465,10 @@ fn parse_recovering_unterminated_strings<'a>(
   }
 }
 
-/// If the diagnostic is for a string literal that a line break left
-/// unterminated, returns the offsets of its opening quote and the line break.
-fn unterminated_string_at_line_break(
+/// If the diagnostic is for a string literal that a line break or the end of
+/// the text left unterminated, returns the offsets of its opening quote and of
+/// the line break (or the end of the text).
+fn unterminated_string_end(
   diagnostic: &OxcDiagnostic,
   text: &str,
 ) -> Option<(usize, usize)> {
@@ -477,11 +478,20 @@ fn unterminated_string_at_line_break(
   let label = diagnostic.labels.first()?;
   let bytes = text.as_bytes();
   let quote_offset = label.offset() as usize;
-  let line_break_offset =
-    (label.offset() as usize + label.len() as usize).checked_sub(1)?;
-  (matches!(bytes.get(quote_offset), Some(b'"' | b'\''))
-    && matches!(bytes.get(line_break_offset), Some(b'\n' | b'\r')))
-  .then_some((quote_offset, line_break_offset))
+  if !matches!(bytes.get(quote_offset), Some(b'"' | b'\'')) {
+    return None;
+  }
+  let label_end = label.offset() as usize + label.len() as usize;
+  let line_break_offset = label_end.checked_sub(1)?;
+  if matches!(bytes.get(line_break_offset), Some(b'\n' | b'\r')) {
+    Some((quote_offset, line_break_offset))
+  } else if label_end == bytes.len() {
+    // like swc, also end a string that is unterminated at the end of the text
+    // (ex. while typing an import specifier in an editor)
+    Some((quote_offset, label_end))
+  } else {
+    None
+  }
 }
 
 /// Diagnostics oxc reports that swc didn't, and that don't affect emit.
