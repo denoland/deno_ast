@@ -11,8 +11,8 @@ use oxc::ast::ast::Program;
 use oxc::ast_visit::VisitMut;
 use oxc::semantic::SemanticBuilder;
 use oxc::transformer::{
-  DecoratorOptions, JsxOptions, TransformOptions, Transformer,
-  TypeScriptOptions,
+  DecoratorOptions, HelperLoaderMode, HelperLoaderOptions, JsxOptions,
+  TransformOptions, Transformer, TypeScriptOptions,
 };
 
 use crate::EmitError;
@@ -28,6 +28,7 @@ use crate::emit;
 
 use deno_error::JsError;
 
+mod helpers;
 mod jsx_precompile;
 mod transforms;
 
@@ -248,6 +249,12 @@ impl<'a> ParsedSource<'a> {
 
     let transpile_options =
       resolve_transpile_options(self.media_type, transpile_options);
+    ensure_no_ecma_decorators(
+      &self.program,
+      &transpile_options,
+      &self.specifier,
+      self.text_info_lazy(),
+    )?;
 
     // If @jsxImportSource pragma is found in comments, switch to automatic
     // runtime to match SWC/Babel behavior where @jsxImportSource implies
@@ -336,6 +343,8 @@ impl<'a> ParsedSource<'a> {
     let transform_ret =
       transformer.build_with_scoping(scoping, &mut self.program);
     ensure_no_transform_errors(&transform_ret.diagnostics)?;
+    helpers::inline_helpers(allocator, &mut self.program)
+      .map_err(TransformProgramError::Transform)?;
 
     // Apply custom post-transforms: transform any import declarations
     // inserted by the JSX transform to variable declarations
@@ -507,7 +516,53 @@ fn build_transform_options(
     typescript,
     jsx,
     decorator,
+    // oxc can't inline helpers itself, so they're imported from a
+    // placeholder module that `helpers::inline_helpers` replaces.
+    helper_loader: HelperLoaderOptions {
+      module_name: helpers::HELPER_MODULE.into(),
+      mode: HelperLoaderMode::Runtime,
+    },
     ..Default::default()
+  }
+}
+
+/// oxc can't lower TC39 decorators, so error instead of emitting code that
+/// fails to parse in runtimes without native decorator support.
+fn ensure_no_ecma_decorators(
+  program: &Program<'_>,
+  options: &TranspileOptions,
+  specifier: &ModuleSpecifier,
+  text_info: &crate::SourceTextInfo,
+) -> Result<(), ParseDiagnosticsError> {
+  use oxc::ast_visit::Visit;
+
+  struct FindDecorator(Option<oxc::span::Span>);
+  impl<'a> Visit<'a> for FindDecorator {
+    fn visit_decorator(&mut self, it: &oxc::ast::ast::Decorator<'a>) {
+      self.0.get_or_insert(it.span);
+    }
+  }
+
+  if !matches!(options.decorators, DecoratorsTranspileOption::Ecma) {
+    return Ok(());
+  }
+  let mut finder = FindDecorator(None);
+  finder.visit_program(program);
+  match finder.0 {
+    Some(span) => {
+      Err(ParseDiagnosticsError(vec![ParseDiagnostic::from_message(
+        concat!(
+          "TC39 decorators are not supported. Use TypeScript's experimental ",
+          "decorators instead by setting \"experimentalDecorators\": true in ",
+          "the compiler options."
+        )
+        .to_string(),
+        specifier,
+        text_info.clone(),
+        span,
+      )]))
+    }
+    None => Ok(()),
   }
 }
 
@@ -531,6 +586,12 @@ pub fn transform_program<'a>(
   module_kind: ModuleKind,
 ) -> Result<(), TransformProgramError> {
   ensure_no_fatal_diagnostics(diagnostics.for_module_kind(module_kind))?;
+  ensure_no_ecma_decorators(
+    program,
+    options,
+    specifier,
+    &crate::SourceTextInfo::new(program.source_text.into()),
+  )?;
 
   let transform_options = build_transform_options(options, specifier);
 
@@ -547,6 +608,8 @@ pub fn transform_program<'a>(
   let transform_ret = transformer.build_with_scoping(scoping, program);
 
   ensure_no_transform_errors(&transform_ret.diagnostics)?;
+  helpers::inline_helpers(allocator, program)
+    .map_err(TransformProgramError::Transform)?;
 
   Ok(())
 }
@@ -611,6 +674,56 @@ mod tests {
     let encoded = text[index + prefix.len()..].trim_end();
     let decoded = base64::prelude::BASE64_STANDARD.decode(encoded).unwrap();
     (&text[..index], serde_json::from_slice(&decoded).unwrap())
+  }
+
+  /// Parses `source` as a program, with the media type taken from
+  /// `specifier`, and transpiles it without a source map.
+  fn transpile_with_options(
+    specifier: &str,
+    source: &str,
+    options: &TranspileOptions,
+  ) -> Result<String, TranspileError> {
+    transpile_with_emit_options(
+      specifier,
+      source,
+      options,
+      &EmitOptions {
+        source_map: SourceMapOption::None,
+        ..Default::default()
+      },
+    )
+  }
+
+  fn transpile_with_emit_options(
+    specifier: &str,
+    source: &str,
+    options: &TranspileOptions,
+    emit_options: &EmitOptions,
+  ) -> Result<String, TranspileError> {
+    let specifier = ModuleSpecifier::parse(specifier).unwrap();
+    let allocator = Allocator::default();
+    let mut parsed = parse_program(
+      &allocator,
+      ParseParams {
+        media_type: MediaType::from_specifier(&specifier),
+        specifier,
+        text: source.into(),
+        capture_tokens: false,
+        maybe_source_type: None,
+        scope_analysis: false,
+      },
+    )
+    .map_err(|err| ParseDiagnosticsError(vec![err]))?;
+    Ok(
+      parsed
+        .transpile(
+          &allocator,
+          options,
+          &TranspileModuleOptions::default(),
+          emit_options,
+        )?
+        .text,
+    )
   }
 
   #[test]
@@ -1263,7 +1376,6 @@ module.exports = function App() {
   }
 
   #[test]
-  #[ignore = "oxc only emits legacy decorators via a helper import from `@oxc-project/runtime` (its inline helper mode is not implemented), so the `_ts_decorate` helper is not inlined"]
   fn test_transpile_decorators() {
     let specifier =
       ModuleSpecifier::parse("https://deno.land/x/mod.ts").unwrap();
@@ -1312,10 +1424,11 @@ module.exports = function App() {
       )
       .unwrap()
       .text;
-    let expected = r#"function _ts_decorate(decorators, target, key, desc) {
+    // the helper is inlined rather than imported from a runtime package
+    let expected = r#"function _decorate(decorators, target, key, desc) {
   var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
   if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
-  else for(var i = decorators.length - 1; i >= 0; i--)if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
+  else for (var i = decorators.length - 1; i >= 0; i--) if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
   return c > 3 && r && Object.defineProperty(target, key, r), r;
 }
 function enumerable(value) {
@@ -1328,67 +1441,105 @@ export class A {
     Test.value;
   }
 }
-_ts_decorate([
-  enumerable(false)
-], A.prototype, "a", null);"#;
+_decorate([enumerable(false)], A.prototype, "a", null);
+"#;
     assert_eq!(&code[0..expected.len()], expected);
   }
 
   #[test]
-  #[ignore = "oxc does not implement the TC39 decorators proposal transform, so the decorators are left in the output"]
-  fn test_transpile_decorators_proposal() {
-    let specifier =
-      ModuleSpecifier::parse("https://deno.land/x/mod.ts").unwrap();
-    let source = r#"
-    function enumerable(value: boolean) {
-      return function (
-        _target: any,
-        _propertyKey: string,
-        descriptor: PropertyDescriptor,
-      ) {
-        descriptor.enumerable = value;
-        return descriptor;
-      };
-    }
-
-    export class A {
-      @enumerable(false)
-      a() {
-        Test.value;
-      }
-    }
-    "#;
-    let allocator = Allocator::default();
-    let mut program = parse_program(
-      &allocator,
-      ParseParams {
-        specifier,
-        text: source.into(),
-        media_type: MediaType::TypeScript,
-        capture_tokens: false,
-        maybe_source_type: None,
-        scope_analysis: false,
+  fn test_transpile_decorators_metadata_and_params() {
+    let code = transpile_with_options(
+      "file:///mod.ts",
+      r#"import { dec } from "./dec.ts";
+@dec
+export class A {
+  constructor(@dec x: string) {}
+  @dec m(@dec y: Map<string, number>): string { return ""; }
+}
+"#,
+      &TranspileOptions {
+        decorators: DecoratorsTranspileOption::LegacyTypeScript {
+          emit_metadata: true,
+        },
+        ..Default::default()
       },
     )
     .unwrap();
-    let code = program
-      .transpile(
-        &allocator,
-        &TranspileOptions {
-          decorators: DecoratorsTranspileOption::Ecma,
-          ..Default::default()
-        },
-        &TranspileModuleOptions::default(),
-        &EmitOptions::default(),
-      )
-      .unwrap()
-      .text;
-    let expected =
-      include_str!("./testdata/tc39_decorator_proposal_output.txt");
-    assert_eq!(
-      &code[0..std::cmp::min(expected.len(), code.len())],
-      expected
+    // every helper is inlined and nothing is imported from a helper module
+    assert!(!code.contains("helpers/"), "{code}");
+    for helper in [
+      "function _decorate(",
+      "function _decorateMetadata(",
+      "function _decorateParam(",
+    ] {
+      assert_eq!(code.matches(helper).count(), 1, "{helper}\n{code}");
+    }
+    assert!(code.contains("_decorateParam(0, dec)"), "{code}");
+    assert!(
+      code.contains(r#"_decorateMetadata("design:returntype", String)"#),
+      "{code}"
     );
+    // the user's import is kept
+    assert!(
+      code.contains(r#"import { dec } from "./dec.ts";"#),
+      "{code}"
+    );
+  }
+
+  #[test]
+  fn test_transpile_decorators_cjs_inlines_helpers() {
+    let code = transpile_with_options(
+      "file:///mod.cts",
+      "function dec(..._: any[]) {}\nclass A { @dec m() {} }\nexport = A;\n",
+      &TranspileOptions {
+        decorators: DecoratorsTranspileOption::LegacyTypeScript {
+          emit_metadata: false,
+        },
+        ..Default::default()
+      },
+    )
+    .unwrap();
+    assert!(!code.contains("require("), "{code}");
+    assert!(code.contains("function _decorate("), "{code}");
+  }
+
+  #[test]
+  fn test_transpile_decorators_proposal_errors() {
+    // oxc can't lower TC39 decorators, and emitting them unchanged fails to
+    // parse in V8, so this is reported as an error at the decorator.
+    let err = transpile_with_options(
+      "file:///mod.ts",
+      r#"function logged(f: any, c: any) { return f; }
+class A { @logged m() { return 1; } }
+"#,
+      &TranspileOptions {
+        decorators: DecoratorsTranspileOption::Ecma,
+        ..Default::default()
+      },
+    )
+    .unwrap_err();
+    assert_eq!(
+      err.to_string(),
+      [
+        "SyntaxError: TC39 decorators are not supported. Use TypeScript's experimental decorators instead by setting \"experimentalDecorators\": true in the compiler options.",
+        "  |",
+        "2 | class A { @logged m() { return 1; } }",
+        "  |           ~~~~~~~",
+        "    at file:///mod.ts:2:11",
+      ]
+      .join("\n")
+    );
+
+    // code without decorators is unaffected
+    transpile_with_options(
+      "file:///mod.ts",
+      "class A { m() {} }",
+      &TranspileOptions {
+        decorators: DecoratorsTranspileOption::Ecma,
+        ..Default::default()
+      },
+    )
+    .unwrap();
   }
 
   #[test]
