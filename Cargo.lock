@@ -142,6 +142,7 @@ dependencies = [
  "oxc_sourcemap",
  "percent-encoding",
  "pretty_assertions",
+ "self_cell",
  "serde",
  "serde_json",
  "thiserror",

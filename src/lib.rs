@@ -18,6 +18,7 @@ pub mod diagnostics;
 mod emit;
 mod exports;
 mod lexing;
+mod owned_parsed_source;
 mod parsed_source;
 mod parsing;
 #[cfg(feature = "scopes")]
@@ -38,6 +39,7 @@ pub use deno_media_type::*;
 pub use emit::*;
 pub use exports::*;
 pub use lexing::*;
+pub use owned_parsed_source::*;
 pub use parsed_source::*;
 pub use parsing::*;
 #[cfg(feature = "scopes")]
