@@ -3,25 +3,21 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 
+use oxc::ast::ast::*;
+use oxc::ast_visit::Visit;
+use oxc::ast_visit::walk;
+
+use crate::JSStrExt;
 use crate::ParsedSource;
-use crate::ProgramRef;
-use crate::swc::ast::*;
-use crate::swc::atoms::Atom;
-use crate::swc::ecma_visit::Visit;
-use crate::swc::ecma_visit::VisitWith;
-use crate::swc::ecma_visit::noop_visit_type;
 
 pub type CjsAnalysis = crate::ModuleExportsAndReExports;
 
-impl ParsedSource {
+impl ParsedSource<'_> {
   /// Analyzes the script for CommonJS exports and re-exports based on similar
   /// functionality to cjs-module-lexer (https://github.com/nodejs/cjs-module-lexer).
   pub fn analyze_cjs(&self) -> CjsAnalysis {
     let mut visitor = CjsVisitor::default();
-    match self.program_ref() {
-      ProgramRef::Module(n) => visitor.visit_module(n),
-      ProgramRef::Script(n) => visitor.visit_script(n),
-    };
+    visitor.visit_program(&self.program);
     visitor.take_result()
   }
 }
@@ -69,75 +65,68 @@ impl CjsVisitor {
     self.unsafe_getters.insert(name.to_string());
   }
 
-  /// This will take `_external003[key]` and the symbol for `key` and return "external003"
-  /// ```js
-  /// var _external003 = require("external003");
-  /// Object.keys(_external003).forEach(function (key) {
-  ///   exports[key] = _external003[key];
-  /// });
-  /// ```
   fn get_member_require_value(
     &self,
-    member: &MemberExpr,
-    key: &Atom,
+    member: &MemberExpression,
+    key: &str,
   ) -> Option<String> {
-    let obj_ident = member.obj.as_ident()?;
-    let require_value = self.var_assignments.get(&*obj_ident.sym).cloned()?;
-    let prop_ident = member.prop.as_computed()?.expr.as_ident()?;
-    if &prop_ident.sym == key {
+    let obj_ident = get_static_member_obj_ident(member)?;
+    let require_value = self.var_assignments.get(obj_ident).cloned()?;
+    let prop = get_computed_member_prop_ident(member)?;
+    if prop == key {
       Some(require_value)
     } else {
       None
     }
   }
 
-  fn visit_object_define(&mut self, call_expr: &CallExpr) {
-    match &*call_expr.args[1].expr {
-      // Object.defineProperty(exports, "someExport", { ... });
-      Expr::Lit(Lit::Str(str)) => {
-        let lit_value = &*str.value;
-        if is_valid_object_define_obj_lit(&call_expr.args[2].expr) {
-          self.add_export(&lit_value.to_string_lossy());
+  fn visit_object_define(&mut self, call_expr: &CallExpression) {
+    let args = &call_expr.arguments;
+    if args.len() < 3 {
+      return;
+    }
+    match &args[1] {
+      Argument::StringLiteral(str_lit) => {
+        let lit_value = str_lit.value.to_str_lossy();
+        if is_valid_object_define_obj_lit(&args[2]) {
+          self.add_export(&lit_value);
         } else {
-          self.add_unsafe_getter(&lit_value.to_string_lossy());
+          self.add_unsafe_getter(&lit_value);
         }
       }
-      // Object.defineProperty(exports, key, { ... });
-      Expr::Ident(object_define_prop_ident) => {
-        if let Some(obj_lit) = call_expr.args[2].expr.as_object()
+      Argument::Identifier(ident) => {
+        let ident_name = ident.name.as_str();
+        if let Some(obj_lit) = get_arg_as_object_expr(&args[2])
           && let Some(get_prop) = get_object_define_get_prop(obj_lit)
+          && let Some(return_expr) = get_prop_return_expr(get_prop)
+          && let Some(member) = return_expr.as_member_expression()
+          && let Some(require_value) =
+            self.get_member_require_value(member, ident_name)
         {
-          // get: function () {
-          //   return _external002[key];
-          // }
-          if let Some(Expr::Member(member)) = get_prop_return_expr(get_prop)
-            && let Some(require_value) = self
-              .get_member_require_value(member, &object_define_prop_ident.sym)
-          {
-            self.add_reexport(&require_value);
-          }
+          self.add_reexport(&require_value);
         }
       }
       _ => {}
     }
   }
 
-  fn visit_exports_right_expr(&mut self, right_expr: &Expr) {
+  fn visit_exports_right_expr(&mut self, right_expr: &Expression) {
     match right_expr {
-      Expr::Object(object_lit) => {
-        for prop in &object_lit.props {
+      Expression::ObjectExpression(object_lit) => {
+        for prop in &object_lit.properties {
           match prop {
-            PropOrSpread::Prop(prop) => {
-              if let Some(prop_name) = get_prop_name(prop) {
+            ObjectPropertyKind::ObjectProperty(prop) => {
+              if let Some(prop_name) = get_property_key_name(&prop.key) {
                 if is_supported_object_prop(prop) {
-                  self.add_export(prop_name);
+                  self.add_export(&prop_name);
                 } else {
-                  self.add_unsafe_getter(prop_name);
+                  self.add_unsafe_getter(&prop_name);
                 }
               }
             }
-            PropOrSpread::Spread(spread) => {
-              if let Some(require_value) = get_expr_require_value(&spread.expr)
+            ObjectPropertyKind::SpreadProperty(spread) => {
+              if let Some(require_value) =
+                get_expr_require_value(&spread.argument)
               {
                 self.add_reexport(require_value);
               }
@@ -145,254 +134,323 @@ impl CjsVisitor {
           }
         }
       }
-      Expr::Call(call_expr) => {
-        // module.exports = require(...);
+      Expression::CallExpression(call_expr) => {
         if let Some(require_value) = get_call_expr_require_value(call_expr) {
           self.set_reexport_assignment_value(require_value);
         }
       }
-      Expr::Assign(right_assign_expr) => {
-        if right_assign_expr.op == AssignOp::Assign {
-          self.visit_exports_right_expr(&right_assign_expr.right);
-        }
+      Expression::AssignmentExpression(right_assign_expr)
+        if right_assign_expr.operator == AssignmentOperator::Assign =>
+      {
+        self.visit_exports_right_expr(&right_assign_expr.right);
       }
       _ => {}
-    };
+    }
   }
 }
 
-impl Visit for CjsVisitor {
-  noop_visit_type!();
-
-  fn visit_var_decl(&mut self, stmt: &VarDecl) {
-    for decl in &stmt.decls {
-      if let Some(id) = decl.name.as_ident()
-        && let Some(init) = &decl.init
+impl<'a> Visit<'a> for CjsVisitor {
+  fn visit_variable_declaration(&mut self, decl: &VariableDeclaration<'a>) {
+    for declarator in &decl.declarations {
+      if let Some(id) = declarator.id.get_binding_identifier()
+        && let Some(init) = &declarator.init
         && let Some(require_value) = get_expr_require_value(init)
       {
         self
           .var_assignments
-          .insert(id.id.sym.to_string(), require_value.to_string());
+          .insert(id.name.to_string(), require_value.to_string());
       }
     }
-    stmt.visit_children_with(self);
+    walk::walk_variable_declaration(self, decl);
   }
 
-  fn visit_call_expr(&mut self, call_expr: &CallExpr) {
-    // Object.defineProperty(exports, ..., { ... });
+  fn visit_call_expression(&mut self, call_expr: &CallExpression<'a>) {
     if is_object_define(call_expr) {
-      self.visit_object_define(call_expr)
-    } else if is_export_callee(&call_expr.callee) {
-      // __export, __exportStar, tslib.__export, etc...
-      if let Some(name) =
+      self.visit_object_define(call_expr);
+    } else if is_export_callee(&call_expr.callee)
+      && let Some(name) =
         get_export_require_arg(call_expr, &self.var_assignments)
-      {
-        self.add_reexport(&name);
-      }
+    {
+      self.add_reexport(&name);
     }
 
-    call_expr.visit_children_with(self);
-
-    fn is_object_define(call_expr: &CallExpr) -> bool {
-      is_object_define_callee(&call_expr.callee)
-        && call_expr.args.len() >= 3
-        && is_module_exports_or_exports(&call_expr.args[0].expr)
-        && call_expr.args[0].spread.is_none()
-        && call_expr.args[1].spread.is_none()
-        && call_expr.args[2].spread.is_none()
-    }
-
-    fn is_object_define_callee(callee: &Callee) -> bool {
-      let member = match get_callee_member_expr(callee) {
-        Some(member) => member,
-        None => return false,
-      };
-      get_expr_ident_text(&member.obj) == Some("Object")
-        && get_member_prop_ident_text(&member.prop) == Some("defineProperty")
-    }
-
-    fn is_export_callee(callee: &Callee) -> bool {
-      if let Some(member) = get_callee_member_expr(callee) {
-        // ex. tslib.__exportStar
-        if member.obj.as_ident().is_some()
-          && let Some(right_side) = get_member_prop_ident_text(&member.prop)
-        {
-          return matches!(right_side, "__exportStar" | "__export");
-        }
-      } else if let Some(ident) = get_callee_ident(callee) {
-        return matches!(&*ident.sym, "__exportStar" | "__export");
-      }
-      false
-    }
-
-    fn get_export_require_arg(
-      call_expr: &CallExpr,
-      var_assignments: &HashMap<String, String>,
-    ) -> Option<String> {
-      if call_expr.args.iter().any(|a| a.spread.is_some()) {
-        return None;
-      }
-
-      // tslib.__exportStar(require("./file"))
-      if call_expr.args.len() == 1
-        // (0, tslib_1.__exportStar)(require("./file"), exports);
-        || call_expr.args.len() == 2 && is_exports_expr(&call_expr.args[1].expr)
-      {
-        if let Some(require_value) =
-          get_expr_require_value(&call_expr.args[0].expr)
-        {
-          return Some(require_value.to_string());
-        }
-        if let Some(ident) = call_expr.args[0].expr.as_ident() {
-          // Handle __export(require("something"))
-          // https://github.com/nodejs/node/blob/65df9ad6438ca0c852a8f208361ae9507e072c9e/deps/merve/merve.h#L99
-          return var_assignments.get(&*ident.sym).cloned();
-        }
-      }
-
-      None
-    }
+    walk::walk_call_expression(self, call_expr);
   }
 
-  fn visit_assign_expr(&mut self, assign_expr: &AssignExpr) {
-    if assign_expr.op != AssignOp::Assign {
+  fn visit_assignment_expression(
+    &mut self,
+    assign_expr: &AssignmentExpression<'a>,
+  ) {
+    if assign_expr.operator != AssignmentOperator::Assign {
       return;
     }
 
-    // check if left hand side is "module.exports = " or "exports ="
     match &assign_expr.left {
-      AssignTarget::Simple(SimpleAssignTarget::Ident(left_ident)) => {
-        if is_exports_ident(&left_ident.id) {
+      AssignmentTarget::AssignmentTargetIdentifier(left_ident) => {
+        if is_exports_name(left_ident.name.as_str()) {
           self.visit_exports_right_expr(&assign_expr.right);
         }
       }
-      AssignTarget::Simple(SimpleAssignTarget::Member(left_member)) => {
-        if is_module_exports_member(left_member) {
-          self.visit_exports_right_expr(&assign_expr.right);
-        } else if is_module_exports_or_exports(&left_member.obj) {
-          // check for:
-          // * `exports["something"] = other`
-          // * `exports.something = other`
-          if let Some(prop_name) = get_member_prop_text(&left_member.prop) {
-            self.add_export(prop_name);
-          } else if let Some(right_member) = assign_expr.right.as_member() {
-            // check for:
-            // * `exports[key] = _something[key];
-            let computed = left_member.prop.as_computed();
-            let computed_ident = computed.and_then(|c| c.expr.as_ident());
-            if let Some(computed_ident) = computed_ident
+      _ => {
+        if let Some(member) = assign_expr.left.as_member_expression() {
+          if is_module_exports_member(member) {
+            self.visit_exports_right_expr(&assign_expr.right);
+          } else if is_module_exports_or_exports_obj(member) {
+            if let Some(prop_name) = get_member_expr_prop_text(member) {
+              self.add_export(&prop_name);
+            } else if let Some(right_member) =
+              assign_expr.right.as_member_expression()
+              && let Some(computed_name) =
+                get_computed_member_prop_ident(member)
               && let Some(require_value) =
-                self.get_member_require_value(right_member, &computed_ident.sym)
+                self.get_member_require_value(right_member, computed_name)
             {
               self.add_reexport(&require_value);
             }
           }
         }
       }
-      _ => {}
     }
 
-    assign_expr.visit_children_with(self);
+    walk::walk_assignment_expression(self, assign_expr);
   }
 }
 
-fn is_module_exports_or_exports(expr: &Expr) -> bool {
-  is_module_exports_expr(expr) || is_exports_expr(expr)
+// --- Helper functions ---
+
+fn is_module_exports_or_exports_obj(member: &MemberExpression) -> bool {
+  is_module_exports_expr(member.object()) || is_exports_expr(member.object())
 }
 
-fn is_module_exports_expr(expr: &Expr) -> bool {
-  if let Some(member_expr) = expr.as_member() {
-    is_module_exports_member(member_expr)
+fn is_module_exports_expr(expr: &Expression) -> bool {
+  if let Some(member) = expr.as_member_expression() {
+    is_module_exports_member(member)
   } else {
     false
   }
 }
 
-fn is_module_exports_member(member_expr: &MemberExpr) -> bool {
-  if let Some(obj_ident) = member_expr.obj.as_ident()
-    && obj_ident.sym == *"module"
+fn is_module_exports_member(member: &MemberExpression) -> bool {
+  if let Some(obj_name) = get_expr_ident_name(member.object())
+    && obj_name == "module"
   {
-    return get_member_prop_text(&member_expr.prop) == Some("exports");
+    return get_member_expr_prop_text(member)
+      .map(|p| p == "exports")
+      .unwrap_or(false);
   }
   false
 }
 
-fn is_exports_expr(expr: &Expr) -> bool {
-  expr.as_ident().map(is_exports_ident).unwrap_or(false)
+fn is_exports_expr(expr: &Expression) -> bool {
+  get_expr_ident_name(expr)
+    .map(is_exports_name)
+    .unwrap_or(false)
 }
 
-fn is_exports_ident(ident: &Ident) -> bool {
-  &ident.sym == "exports"
+fn is_exports_name(name: &str) -> bool {
+  name == "exports"
 }
 
-fn get_expr_require_value(expr: &Expr) -> Option<&str> {
+fn get_expr_require_value<'a>(expr: &'a Expression) -> Option<&'a str> {
   match expr {
-    Expr::Call(call_expr) => get_call_expr_require_value(call_expr),
+    Expression::CallExpression(call_expr) => {
+      get_call_expr_require_value(call_expr)
+    }
     _ => None,
   }
 }
 
-fn get_call_expr_require_value(call_expr: &CallExpr) -> Option<&str> {
-  let callee_expr = call_expr.callee.as_expr()?;
-  let ident = callee_expr.as_ident()?;
-  match &*ident.sym {
+fn get_call_expr_require_value<'a>(
+  call_expr: &'a CallExpression,
+) -> Option<&'a str> {
+  let callee_name = get_expr_ident_name(&call_expr.callee)?;
+  match callee_name {
     "require" => {
-      let arg = call_expr.args.first()?;
-      let lit = arg.expr.as_lit()?;
-      if let Lit::Str(str) = lit {
-        return str.value.as_str();
+      let arg = call_expr.arguments.first()?;
+      if let Argument::StringLiteral(str_lit) = arg {
+        return str_lit.value.as_str();
       }
     }
-    // _interopRequireWildcard(require(...))
     "_interopRequireWildcard" => {
-      let arg = call_expr.args.first()?;
-      let call_expr = arg.expr.as_call()?;
-      return get_call_expr_require_value(call_expr);
+      let arg = call_expr.arguments.first()?;
+      if let Argument::CallExpression(inner_call) = arg {
+        return get_call_expr_require_value(inner_call);
+      }
     }
     _ => {}
   }
   None
 }
 
-fn get_callee_member_expr(callee: &Callee) -> Option<&MemberExpr> {
-  let expr = callee.as_expr()?;
-  match &**expr {
-    // Object.define(...)
-    // tslib.__exportStar(require("./file"))
-    Expr::Member(member) => Some(member),
-    // (0, tslib_1.__exportStar)(require("./file"), exports);
-    Expr::Paren(paren) => {
-      let seq = paren.expr.as_seq()?;
-      if seq.exprs.len() != 2 {
-        return None;
-      }
-      let first_expr = seq.exprs.first()?.as_lit()?;
-      let is_first_expr_zero =
-        matches!(first_expr, Lit::Num(num) if num.value == 0f64);
-      if !is_first_expr_zero {
-        return None;
-      }
-      let second_expr = seq.exprs.get(1)?.as_member()?;
-      Some(second_expr)
+fn get_expr_ident_name<'a>(expr: &'a Expression) -> Option<&'a str> {
+  match expr {
+    Expression::Identifier(ident) => Some(ident.name.as_str()),
+    _ => None,
+  }
+}
+
+fn get_static_member_obj_ident<'a>(
+  member: &'a MemberExpression,
+) -> Option<&'a str> {
+  get_expr_ident_name(member.object())
+}
+
+fn get_computed_member_prop_ident<'a>(
+  member: &'a MemberExpression,
+) -> Option<&'a str> {
+  match member {
+    MemberExpression::ComputedMemberExpression(computed) => {
+      get_expr_ident_name(&computed.expression)
     }
     _ => None,
   }
 }
 
-fn get_callee_ident(callee: &Callee) -> Option<&Ident> {
-  callee.as_expr()?.as_ident()
+fn get_member_expr_prop_text(member: &MemberExpression) -> Option<String> {
+  match member {
+    MemberExpression::StaticMemberExpression(static_member) => {
+      Some(static_member.property.name.to_string())
+    }
+    MemberExpression::ComputedMemberExpression(computed) => {
+      if let Expression::StringLiteral(str_lit) = &computed.expression {
+        Some(str_lit.value.to_string_lossy())
+      } else {
+        None
+      }
+    }
+    _ => None,
+  }
 }
 
-fn is_valid_object_define_obj_lit(expr: &Expr) -> bool {
-  let obj = match expr.as_object() {
+fn is_object_define(call_expr: &CallExpression) -> bool {
+  is_object_define_callee(&call_expr.callee)
+    && call_expr.arguments.len() >= 3
+    && is_module_exports_or_exports_arg(&call_expr.arguments[0])
+    && !call_expr.arguments[0].is_spread()
+    && !call_expr.arguments[1].is_spread()
+    && !call_expr.arguments[2].is_spread()
+}
+
+fn is_module_exports_or_exports_arg(arg: &Argument) -> bool {
+  match arg {
+    Argument::Identifier(ident) => is_exports_name(ident.name.as_str()),
+    _ => {
+      if let Some(member) = arg.as_member_expression() {
+        is_module_exports_member(member)
+      } else {
+        false
+      }
+    }
+  }
+}
+
+fn is_object_define_callee(callee: &Expression) -> bool {
+  if let Some(member) = get_callee_member_expr(callee) {
+    get_expr_ident_name(member.object()) == Some("Object")
+      && get_member_expr_prop_text(member)
+        .map(|p| p == "defineProperty")
+        .unwrap_or(false)
+  } else {
+    false
+  }
+}
+
+fn is_export_callee(callee: &Expression) -> bool {
+  if let Some(member) = get_callee_member_expr(callee) {
+    if get_expr_ident_name(member.object()).is_some()
+      && let Some(right_side) = get_member_expr_prop_text(member)
+    {
+      return matches!(right_side.as_str(), "__exportStar" | "__export");
+    }
+  } else if let Some(name) = get_expr_ident_name(callee) {
+    return matches!(name, "__exportStar" | "__export");
+  }
+  false
+}
+
+fn get_callee_member_expr<'a>(
+  expr: &'a Expression<'a>,
+) -> Option<&'a MemberExpression<'a>> {
+  if let Some(member) = expr.as_member_expression() {
+    return Some(member);
+  }
+  if let Expression::ParenthesizedExpression(paren) = expr
+    && let Expression::SequenceExpression(seq) = &paren.expression
+  {
+    if seq.expressions.len() != 2 {
+      return None;
+    }
+    let first = &seq.expressions[0];
+    if let Expression::NumericLiteral(num) = first {
+      if num.value != 0f64 {
+        return None;
+      }
+    } else {
+      return None;
+    }
+    return seq.expressions[1].as_member_expression();
+  }
+  None
+}
+
+fn get_export_require_arg(
+  call_expr: &CallExpression,
+  var_assignments: &HashMap<String, String>,
+) -> Option<String> {
+  if call_expr.arguments.iter().any(|a| a.is_spread()) {
+    return None;
+  }
+
+  if call_expr.arguments.len() == 1
+    || (call_expr.arguments.len() == 2
+      && is_exports_arg(&call_expr.arguments[1]))
+  {
+    if let Some(require_value) =
+      get_arg_expr_require_value(&call_expr.arguments[0])
+    {
+      return Some(require_value.to_string());
+    }
+    if let Argument::Identifier(ident) = &call_expr.arguments[0] {
+      return var_assignments.get(ident.name.as_str()).cloned();
+    }
+  }
+  None
+}
+
+fn is_exports_arg(arg: &Argument) -> bool {
+  match arg {
+    Argument::Identifier(ident) => is_exports_name(ident.name.as_str()),
+    _ => false,
+  }
+}
+
+fn get_arg_expr_require_value<'a>(arg: &'a Argument) -> Option<&'a str> {
+  match arg {
+    Argument::CallExpression(call_expr) => {
+      get_call_expr_require_value(call_expr)
+    }
+    _ => None,
+  }
+}
+
+fn is_valid_object_define_obj_lit(arg: &Argument) -> bool {
+  let obj = match get_arg_as_object_expr(arg) {
     Some(obj) => obj,
     None => return false,
   };
-
   has_supported_get_prop(obj)
 }
 
-fn has_supported_get_prop(obj: &ObjectLit) -> bool {
+fn get_arg_as_object_expr<'a>(
+  arg: &'a Argument,
+) -> Option<&'a ObjectExpression<'a>> {
+  match arg {
+    Argument::ObjectExpression(obj) => Some(obj),
+    _ => None,
+  }
+}
+
+fn has_supported_get_prop(obj: &ObjectExpression) -> bool {
   let get_prop = match get_object_define_get_prop(obj) {
     Some(prop) => prop,
     None => return true,
@@ -400,159 +458,160 @@ fn has_supported_get_prop(obj: &ObjectLit) -> bool {
   is_supported_get_prop(get_prop)
 }
 
-fn get_object_define_get_prop(obj: &ObjectLit) -> Option<&Prop> {
+fn get_object_define_get_prop<'a>(
+  obj: &'a ObjectExpression,
+) -> Option<&'a ObjectProperty<'a>> {
   obj
-    .props
+    .properties
     .iter()
-    .filter_map(|p| {
-      let prop = p.as_prop()?;
-      if get_prop_name(prop) == Some("get") {
-        Some(prop)
-      } else {
-        None
+    .filter_map(|p| match p {
+      ObjectPropertyKind::ObjectProperty(prop) => {
+        if get_property_key_name(&prop.key)
+          .map(|n| n == "get")
+          .unwrap_or(false)
+        {
+          Some(prop.as_ref())
+        } else {
+          None
+        }
       }
+      _ => None,
     })
     .next()
-    .map(|p| &**p)
 }
 
-fn is_supported_object_prop(prop: &Prop) -> bool {
-  match prop {
-    Prop::Method(_) | Prop::KeyValue(_) | Prop::Shorthand(_) => true,
-    Prop::Getter(getter) => match &getter.body {
-      Some(stmt) => is_non_side_effect_block_stmt(stmt),
+fn is_supported_object_prop(prop: &ObjectProperty) -> bool {
+  if prop.method || prop.shorthand {
+    return true;
+  }
+  // It's a key-value prop or getter
+  if prop.kind == PropertyKind::Get {
+    // getter
+    match &prop.value {
+      Expression::FunctionExpression(func) => func
+        .body
+        .as_ref()
+        .map(|b| is_non_side_effect_block_stmt(b))
+        .unwrap_or(false),
       _ => false,
-    },
-    Prop::Assign(_) | Prop::Setter(_) => false,
+    }
+  } else {
+    true
   }
 }
 
-fn is_supported_get_prop(prop: &Prop) -> bool {
-  match prop {
-    Prop::Method(method) => is_non_side_effect_function(&method.function),
-    Prop::KeyValue(key_value) => match &*key_value.value {
-      Expr::Fn(expr) => is_non_side_effect_function(&expr.function),
-      Expr::Arrow(expr) => is_non_side_effect_block_stmt_or_expr(&expr.body),
+fn is_supported_get_prop(prop: &ObjectProperty) -> bool {
+  if prop.method {
+    // method shorthand
+    match &prop.value {
+      Expression::FunctionExpression(func) => func
+        .body
+        .as_ref()
+        .map(|b| is_non_side_effect_block_stmt(b))
+        .unwrap_or(false),
       _ => false,
-    },
-    _ => false,
+    }
+  } else {
+    // key-value
+    match &prop.value {
+      Expression::FunctionExpression(func) => func
+        .body
+        .as_ref()
+        .map(|b| is_non_side_effect_block_stmt(b))
+        .unwrap_or(false),
+      Expression::ArrowFunctionExpression(arrow) => match &arrow.body {
+        ArrowFunctionBody::FunctionBody(body) => {
+          is_non_side_effect_block_stmt(body)
+        }
+        body => body.as_expression().is_some_and(is_non_side_effect_expr),
+      },
+      _ => false,
+    }
   }
 }
 
-fn get_prop_return_expr(prop: &Prop) -> Option<&Expr> {
-  match prop {
-    Prop::Method(method) => get_function_return_expr(&method.function),
-    Prop::KeyValue(key_value) => match &*key_value.value {
-      Expr::Fn(expr) => get_function_return_expr(&expr.function),
-      Expr::Arrow(expr) => match &*expr.body {
-        BlockStmtOrExpr::BlockStmt(stmt) => get_block_stmt_return_expr(stmt),
-        BlockStmtOrExpr::Expr(expr) => Some(expr),
+fn get_prop_return_expr<'a>(
+  prop: &'a ObjectProperty<'a>,
+) -> Option<&'a Expression<'a>> {
+  if prop.method {
+    match &prop.value {
+      Expression::FunctionExpression(func) => func
+        .body
+        .as_ref()
+        .and_then(|b| get_block_stmt_return_expr(b)),
+      _ => None,
+    }
+  } else {
+    match &prop.value {
+      Expression::FunctionExpression(func) => func
+        .body
+        .as_ref()
+        .and_then(|b| get_block_stmt_return_expr(b)),
+      Expression::ArrowFunctionExpression(arrow) => match &arrow.body {
+        ArrowFunctionBody::FunctionBody(body) => {
+          get_block_stmt_return_expr(body)
+        }
+        body => body.as_expression(),
       },
       _ => None,
-    },
-    _ => None,
+    }
   }
 }
 
-fn is_non_side_effect_function(function: &Function) -> bool {
-  function
-    .body
-    .as_ref()
-    .map(is_non_side_effect_block_stmt)
-    .unwrap_or(false)
-}
-
-fn is_non_side_effect_block_stmt_or_expr(node: &BlockStmtOrExpr) -> bool {
-  match node {
-    BlockStmtOrExpr::BlockStmt(stmt) => is_non_side_effect_block_stmt(stmt),
-    BlockStmtOrExpr::Expr(expr) => is_non_side_effect_expr(expr),
-  }
-}
-
-fn is_non_side_effect_block_stmt(stmt: &BlockStmt) -> bool {
+fn is_non_side_effect_block_stmt(stmt: &FunctionBody) -> bool {
   match get_block_stmt_return_expr(stmt) {
     Some(expr) => is_non_side_effect_expr(expr),
     None => false,
   }
 }
 
-fn get_function_return_expr(function: &Function) -> Option<&Expr> {
-  function.body.as_ref().and_then(get_block_stmt_return_expr)
-}
-
-fn get_block_stmt_return_expr(stmt: &BlockStmt) -> Option<&Expr> {
-  if stmt.stmts.len() > 1 || stmt.stmts.is_empty() {
+fn get_block_stmt_return_expr<'a>(
+  body: &'a FunctionBody<'a>,
+) -> Option<&'a Expression<'a>> {
+  if body.statements.len() != 1 {
     return None;
   }
-  match stmt.stmts.first()? {
-    Stmt::Return(stmt) => match &stmt.arg {
-      Some(expr) => Some(expr),
-      _ => None,
-    },
-    _ => None,
+  if let Statement::ReturnStatement(ret) = &body.statements[0] {
+    ret.argument.as_ref()
+  } else {
+    None
   }
 }
 
-fn is_non_side_effect_expr(expr: &Expr) -> bool {
-  match expr {
-    Expr::Member(member) => {
-      is_non_side_effect_expr(&member.obj)
-        && is_non_side_effect_member_prop(&member.prop)
+fn is_non_side_effect_expr(expr: &Expression) -> bool {
+  if let Some(member) = expr.as_member_expression() {
+    return is_non_side_effect_expr(member.object())
+      && is_non_side_effect_member_prop(member);
+  }
+  matches!(
+    expr,
+    Expression::Identifier(_)
+      | Expression::StringLiteral(_)
+      | Expression::NumericLiteral(_)
+      | Expression::BooleanLiteral(_)
+      | Expression::NullLiteral(_)
+      | Expression::ObjectExpression(_)
+  )
+}
+
+fn is_non_side_effect_member_prop(member: &MemberExpression) -> bool {
+  match member {
+    MemberExpression::StaticMemberExpression(_) => true,
+    MemberExpression::PrivateFieldExpression(_) => true,
+    MemberExpression::ComputedMemberExpression(computed) => {
+      is_non_side_effect_expr(&computed.expression)
     }
-    Expr::Ident(_) | Expr::Lit(_) | Expr::Object(_) => true,
-    _ => false,
   }
 }
 
-fn is_non_side_effect_member_prop(member_prop: &MemberProp) -> bool {
-  match member_prop {
-    MemberProp::PrivateName(_) | MemberProp::Ident(_) => true,
-    MemberProp::Computed(computed) => is_non_side_effect_expr(&computed.expr),
-  }
-}
-
-fn get_expr_ident_text(expr: &Expr) -> Option<&str> {
-  match expr {
-    Expr::Ident(ident) => Some(&ident.sym),
+fn get_property_key_name(key: &PropertyKey) -> Option<String> {
+  match key {
+    PropertyKey::StaticIdentifier(ident) => Some(ident.name.to_string()),
+    PropertyKey::StaticStringLiteral(str_lit)
+    | PropertyKey::StringLiteral(str_lit) => {
+      Some(str_lit.value.to_string_lossy())
+    }
     _ => None,
-  }
-}
-
-fn get_member_prop_ident_text(member_prop: &MemberProp) -> Option<&str> {
-  match member_prop {
-    MemberProp::Ident(ident) => Some(&ident.sym),
-    _ => None,
-  }
-}
-
-fn get_member_prop_text(member_prop: &MemberProp) -> Option<&str> {
-  match member_prop {
-    MemberProp::Ident(ident) => Some(&ident.sym),
-    MemberProp::Computed(computed) => match &*computed.expr {
-      Expr::Lit(Lit::Str(str)) => str.value.as_str(),
-      _ => None,
-    },
-    _ => None,
-  }
-}
-
-fn get_prop_name(prop: &Prop) -> Option<&str> {
-  match prop {
-    Prop::KeyValue(prop) => prop_name_from_key(&prop.key),
-    Prop::Shorthand(ident) => Some(&*ident.sym),
-    Prop::Getter(prop) => prop_name_from_key(&prop.key),
-    Prop::Setter(prop) => prop_name_from_key(&prop.key),
-    Prop::Method(prop) => prop_name_from_key(&prop.key),
-    // invalid for object literal, so ignore
-    Prop::Assign(_) => None,
-  }
-}
-
-fn prop_name_from_key(prop: &PropName) -> Option<&str> {
-  match prop {
-    PropName::Ident(ident) => Some(&*ident.sym),
-    PropName::Str(str) => str.value.as_str(),
-    PropName::BigInt(_) | PropName::Computed(_) | PropName::Num(_) => None,
   }
 }
 
@@ -565,6 +624,7 @@ mod test {
   use crate::ModuleSpecifier;
   use crate::ParseParams;
   use crate::parse_script;
+  use oxc::allocator::Allocator;
 
   use super::*;
 
@@ -608,14 +668,18 @@ mod test {
   }
 
   fn parse_cjs(source: &str) -> CjsAnalysisTester {
-    let parsed_source = parse_script(ParseParams {
-      specifier: ModuleSpecifier::parse("file:///example.js").unwrap(),
-      text: source.into(),
-      media_type: MediaType::Cjs,
-      capture_tokens: true,
-      scope_analysis: false,
-      maybe_syntax: None,
-    })
+    let allocator = Allocator::default();
+    let parsed_source = parse_script(
+      &allocator,
+      ParseParams {
+        specifier: ModuleSpecifier::parse("file:///example.js").unwrap(),
+        text: source.into(),
+        media_type: MediaType::Cjs,
+        capture_tokens: true,
+        scope_analysis: false,
+        maybe_source_type: None,
+      },
+    )
     .unwrap();
     let analysis = parsed_source.analyze_cjs();
     CjsAnalysisTester {

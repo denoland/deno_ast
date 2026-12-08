@@ -1,15 +1,11 @@
 // Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
 
+use oxc::syntax::module_record::ExportEntry;
+use oxc::syntax::module_record::ExportExportName;
 use serde::Deserialize;
 use serde::Serialize;
 
 use crate::ParsedSource;
-use crate::ProgramRef;
-use crate::swc::ast::ExportSpecifier;
-use crate::swc::ast::ModuleDecl;
-use crate::swc::ast::ModuleItem;
-use crate::swc::atoms::Atom;
-use crate::swc::utils::find_pat_ids;
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModuleExportsAndReExports {
@@ -17,7 +13,7 @@ pub struct ModuleExportsAndReExports {
   pub reexports: Vec<String>,
 }
 
-impl ParsedSource {
+impl ParsedSource<'_> {
   /// Analyzes the ES runtime exports for require ESM.
   ///
   /// This is used during CJS export analysis when a CJS module
@@ -25,94 +21,41 @@ impl ParsedSource {
   /// to know the exports of the ESM module so it can create its
   /// wrapper ESM module.
   pub fn analyze_es_runtime_exports(&self) -> ModuleExportsAndReExports {
+    let module_record = self.module_record();
     let mut result = ModuleExportsAndReExports::default();
-    if let ProgramRef::Module(n) = self.program_ref() {
-      for m in &n.body {
-        match m {
-          ModuleItem::ModuleDecl(m) => match m {
-            ModuleDecl::Import(_) => {}
-            ModuleDecl::ExportAll(n) => {
-              result
-                .reexports
-                .push(n.src.value.to_string_lossy().into_owned());
-            }
-            ModuleDecl::ExportDecl(d) => {
-              match &d.decl {
-                swc_ecma_ast::Decl::Class(d) => {
-                  result.exports.push(d.ident.sym.to_string());
-                }
-                swc_ecma_ast::Decl::Fn(d) => {
-                  result.exports.push(d.ident.sym.to_string());
-                }
-                swc_ecma_ast::Decl::Var(d) => {
-                  for d in &d.decls {
-                    for id in find_pat_ids::<_, Atom>(&d.name) {
-                      result.exports.push(id.to_string());
-                    }
-                  }
-                }
-                swc_ecma_ast::Decl::TsEnum(d) => {
-                  result.exports.push(d.id.sym.to_string())
-                }
-                swc_ecma_ast::Decl::TsModule(ts_module_decl) => {
-                  match &ts_module_decl.id {
-                    swc_ecma_ast::TsModuleName::Ident(ident) => {
-                      result.exports.push(ident.sym.to_string())
-                    }
-                    swc_ecma_ast::TsModuleName::Str(_) => {
-                      // ignore
-                    }
-                  }
-                }
-                swc_ecma_ast::Decl::Using(d) => {
-                  for d in &d.decls {
-                    for id in find_pat_ids::<_, Atom>(&d.name) {
-                      result.exports.push(id.to_string());
-                    }
-                  }
-                }
-                swc_ecma_ast::Decl::TsInterface(_)
-                | swc_ecma_ast::Decl::TsTypeAlias(_) => {
-                  // ignore types
-                }
-              }
-            }
-            ModuleDecl::ExportNamed(n) => {
-              for s in &n.specifiers {
-                match s {
-                  ExportSpecifier::Namespace(s) => {
-                    result.exports.push(s.name.atom().to_string());
-                  }
-                  ExportSpecifier::Default(_) => {
-                    result.exports.push("default".to_string());
-                  }
-                  ExportSpecifier::Named(n) => {
-                    result.exports.push(
-                      n.exported
-                        .as_ref()
-                        .map(|e| e.atom().to_string())
-                        .unwrap_or_else(|| n.orig.atom().to_string()),
-                    );
-                  }
-                }
-              }
-            }
-            ModuleDecl::ExportDefaultExpr(_)
-            | ModuleDecl::ExportDefaultDecl(_) => {
-              result.exports.push("default".to_string());
-            }
-            ModuleDecl::TsImportEquals(_)
-            | ModuleDecl::TsExportAssignment(_) => {
-              // ignore because it's cjs
-            }
-            ModuleDecl::TsNamespaceExport(_) => {
-              // ignore `export as namespace x;` as it's type only
-            }
-          },
-          ModuleItem::Stmt(_) => {}
+
+    // Type-only exports (`export type { A }`, `export interface B {}`,
+    // `export declare const c`) do not exist at runtime.
+    let mut entries: Vec<&ExportEntry<'_>> = module_record
+      .local_export_entries
+      .iter()
+      .chain(module_record.indirect_export_entries.iter())
+      .filter(|entry| !entry.is_type)
+      .collect();
+    // The module record groups entries by kind, so sort them back into
+    // source order.
+    entries.sort_by_key(|entry| entry.statement_span.start);
+    for entry in entries {
+      match &entry.export_name {
+        ExportExportName::Name(name) => {
+          result.exports.push(name.name.to_string());
         }
+        ExportExportName::Default(_) => {
+          result.exports.push("default".to_string());
+        }
+        ExportExportName::Null => {}
       }
     }
+
+    for entry in &module_record.star_export_entries {
+      if entry.is_type {
+        continue;
+      }
+      if let Some(module_request) = &entry.module_request {
+        result.reexports.push(module_request.name.to_string());
+      }
+    }
+
     result
   }
 }
@@ -122,6 +65,7 @@ mod test {
   use std::cell::RefCell;
 
   use deno_media_type::MediaType;
+  use oxc::allocator::Allocator;
 
   use crate::ModuleSpecifier;
   use crate::ParseParams;
@@ -159,7 +103,6 @@ mod test {
 
   impl Drop for Tester {
     fn drop(&mut self) {
-      // ensures that all values have been asserted for
       if !std::thread::panicking() {
         self.assert_empty();
       }
@@ -167,14 +110,18 @@ mod test {
   }
 
   fn parse(source: &str) -> Tester {
-    let parsed_source = parse_module(ParseParams {
-      specifier: ModuleSpecifier::parse("file:///example.ts").unwrap(),
-      text: source.into(),
-      media_type: MediaType::TypeScript,
-      capture_tokens: true,
-      scope_analysis: false,
-      maybe_syntax: None,
-    })
+    let allocator = Allocator::default();
+    let parsed_source = parse_module(
+      &allocator,
+      ParseParams {
+        specifier: ModuleSpecifier::parse("file:///example.ts").unwrap(),
+        text: source.into(),
+        media_type: MediaType::TypeScript,
+        capture_tokens: true,
+        scope_analysis: false,
+        maybe_source_type: None,
+      },
+    )
     .unwrap();
     let analysis = parsed_source.analyze_es_runtime_exports();
     Tester {
@@ -220,6 +167,53 @@ const Ignored6 = 1;
   }
 
   #[test]
+  fn runtime_exports_default_named_export() {
+    let tester = parse("export { a as default }");
+    tester.assert_exports(vec!["default"]);
+  }
+
+  #[test]
+  fn runtime_exports_source_order() {
+    let tester = parse(
+      "
+export { z } from './other.js';
+export const a = 1;
+export * as y from './other.js';
+export enum B {}
+export namespace C {}
+",
+    );
+    tester.assert_exports(vec!["z", "a", "y", "B", "C"]);
+  }
+
+  #[test]
+  fn runtime_exports_destructuring() {
+    let tester = parse(
+      "
+export const { a, b: [c, ...d], ...e } = obj;
+export let [f, { g = 1 }] = arr;
+",
+    );
+    tester.assert_exports(vec!["a", "c", "d", "e", "f", "g"]);
+  }
+
+  #[test]
+  fn runtime_exports_ignores_types() {
+    let tester = parse(
+      "
+export interface A {}
+export type B = string;
+export type { C };
+export { type D, e } from './other.js';
+export type * from './types.js';
+export declare const f: number;
+export const g = 1;
+",
+    );
+    tester.assert_exports(vec!["e", "g"]);
+  }
+
+  #[test]
   fn runtime_exports_default_expr() {
     let tester = parse("export default 5;");
     tester.assert_exports(vec!["default"]);
@@ -227,13 +221,11 @@ const Ignored6 = 1;
 
   #[test]
   fn runtime_exports_default_decl() {
-    let tester = parse("export default class MyClass {}");
+    let tester = parse("export default class A {}");
     tester.assert_exports(vec!["default"]);
-  }
-
-  #[test]
-  fn runtime_exports_default_named_export() {
-    let tester = parse("export { a as default }");
+    let tester = parse("export default function () {}");
+    tester.assert_exports(vec!["default"]);
+    let tester = parse("export { a as default };");
     tester.assert_exports(vec!["default"]);
   }
 
@@ -241,5 +233,13 @@ const Ignored6 = 1;
   fn runtime_re_export() {
     let tester = parse("export * from './other.js';");
     tester.assert_reexports(vec!["./other.js"]);
+  }
+
+  #[test]
+  fn runtime_exports_ignores_cjs_syntax() {
+    let tester = parse("export = 5;");
+    tester.assert_empty();
+    let tester = parse("import a = require('./a'); export as namespace A;");
+    tester.assert_empty();
   }
 }

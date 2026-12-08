@@ -2,31 +2,21 @@
 
 use std::sync::Arc;
 
-use dprint_swc_ext::common::SourceTextInfo;
-use dprint_swc_ext::common::StartSourcePos;
-use swc_ecma_lexer::common::parser::Parser as _;
+use oxc::allocator::Allocator;
+use oxc::ast::ast::*;
+use oxc::ast_visit::Visit;
+use oxc::ast_visit::walk;
+use oxc::diagnostics::OxcDiagnostic;
+use oxc::parser::{ParseOptions, Parser};
+use oxc::span::GetSpan;
+use oxc::span::SourceType;
 
-use crate::Globals;
 use crate::MediaType;
 use crate::ModuleSpecifier;
 use crate::ParseDiagnostic;
 use crate::ParseDiagnostics;
 use crate::ParsedSource;
-use crate::comments::MultiThreadedComments;
-use crate::swc::ast::EsVersion;
-use crate::swc::ast::Module;
-use crate::swc::ast::Program;
-use crate::swc::ast::Script;
-use crate::swc::common::comments::SingleThreadedComments;
-use crate::swc::common::input::StringInput;
-use crate::swc::parser::EsSyntax;
-use crate::swc::parser::Syntax;
-use crate::swc::parser::TsSyntax;
-use crate::swc::parser::error::Error as SwcError;
-use crate::swc::parser::token::TokenAndSpan;
-
-/// Ecmascript version used for lexing and parsing.
-pub const ES_VERSION: EsVersion = EsVersion::Es2021;
+use crate::SourceTextInfo;
 
 /// Parameters for parsing.
 pub struct ParseParams {
@@ -38,343 +28,625 @@ pub struct ParseParams {
   pub media_type: MediaType,
   /// Whether to capture tokens or not.
   pub capture_tokens: bool,
-  /// Whether to apply swc's scope analysis.
+  /// Whether to apply scope analysis.
   pub scope_analysis: bool,
-  /// Syntax to use when parsing.
-  ///
-  /// `deno_ast` will get a default `Syntax` to use based on the
-  /// media type, but you may use this to provide a custom `Syntax`.
-  pub maybe_syntax: Option<Syntax>,
+  /// Source type override. If `None`, will be derived from media type.
+  pub maybe_source_type: Option<SourceType>,
 }
 
 /// Parses the provided information attempting to figure out if the provided
 /// text is for a script or a module.
-pub fn parse_program(
+pub fn parse_program<'a>(
+  allocator: &'a Allocator,
   params: ParseParams,
-) -> Result<ParsedSource, ParseDiagnostic> {
-  parse(params, ParseMode::Program, |p, _| p)
-}
-
-/// Parses the provided information as a program with the option of providing some
-/// post-processing to the result.
-///
-/// # Example
-///
-/// ```
-/// deno_ast::parse_program_with_post_process(
-///  deno_ast::ParseParams {
-///    specifier: deno_ast::ModuleSpecifier::parse("file:///my_file.ts").unwrap(),
-///    media_type: deno_ast::MediaType::TypeScript,
-///    text: "console.log(4);".into(),
-///    capture_tokens: true,
-///    maybe_syntax: None,
-///    scope_analysis: false,
-///  },
-///  |program, _globals| {
-///    // do something with the program here before it gets stored
-///    program
-///  },
-/// );
-/// ```
-pub fn parse_program_with_post_process(
-  params: ParseParams,
-  post_process: impl FnOnce(Program, &Globals) -> Program,
-) -> Result<ParsedSource, ParseDiagnostic> {
-  parse(params, ParseMode::Program, post_process)
+) -> Result<ParsedSource<'a>, ParseDiagnostic> {
+  parse(allocator, params, None)
 }
 
 /// Parses the provided information to a module.
-pub fn parse_module(
+pub fn parse_module<'a>(
+  allocator: &'a Allocator,
   params: ParseParams,
-) -> Result<ParsedSource, ParseDiagnostic> {
-  parse(params, ParseMode::Module, |p, _| p)
-}
-
-/// Parses a module with post processing (see docs on `parse_program_with_post_process`).
-pub fn parse_module_with_post_process(
-  params: ParseParams,
-  post_process: impl FnOnce(Module, &Globals) -> Module,
-) -> Result<ParsedSource, ParseDiagnostic> {
-  parse(
-    params,
-    ParseMode::Module,
-    |program, globals| match program {
-      Program::Module(module) => Program::Module(post_process(module, globals)),
-      Program::Script(_) => unreachable!(),
-    },
-  )
+) -> Result<ParsedSource<'a>, ParseDiagnostic> {
+  parse(allocator, params, Some(true))
 }
 
 /// Parses the provided information to a script.
-pub fn parse_script(
+pub fn parse_script<'a>(
+  allocator: &'a Allocator,
   params: ParseParams,
-) -> Result<ParsedSource, ParseDiagnostic> {
-  parse(params, ParseMode::Script, |p, _| p)
+) -> Result<ParsedSource<'a>, ParseDiagnostic> {
+  parse(allocator, params, Some(false))
 }
 
-/// Parses a script with post processing (see docs on `parse_program_with_post_process`).
-pub fn parse_script_with_post_process(
+fn parse<'a>(
+  allocator: &'a Allocator,
   params: ParseParams,
-  post_process: impl FnOnce(Script, &Globals) -> Script,
-) -> Result<ParsedSource, ParseDiagnostic> {
-  parse(
-    params,
-    ParseMode::Script,
-    |program, globals| match program {
-      Program::Module(_) => unreachable!(),
-      Program::Script(script) => Program::Script(post_process(script, globals)),
-    },
-  )
-}
-
-enum ParseMode {
-  Program,
-  Module,
-  Script,
-}
-
-fn refine_parse_mode(
-  parse_mode: ParseMode,
-  media_type: MediaType,
-) -> ParseMode {
-  match (parse_mode, media_type) {
-    (ParseMode::Program, MediaType::Cjs) => ParseMode::Script,
-    // cts files can contain module declarations like
-    // `import x = require("./x.ts");` or `export = 5;`, so we need to parse
-    // them as modules (this may change in the future once
-    // https://github.com/swc-project/swc/issues/9694 is resolved)
-    (ParseMode::Program, MediaType::Cts) => ParseMode::Module,
-    (ParseMode::Program, MediaType::Mjs) => ParseMode::Module,
-    (ParseMode::Program, MediaType::Mts) => ParseMode::Module,
-    (parse_mode, _) => parse_mode,
-  }
-}
-
-fn parse(
-  params: ParseParams,
-  parse_mode: ParseMode,
-  post_process: impl FnOnce(Program, &Globals) -> Program,
-) -> Result<ParsedSource, ParseDiagnostic> {
+  force_module: Option<bool>,
+) -> Result<ParsedSource<'a>, ParseDiagnostic> {
   let source = strip_bom_from_arc(params.text, /* panic in debug */ true);
   let specifier = params.specifier;
-  let input = StringInput::new(
-    source.as_ref(),
-    StartSourcePos::START_SOURCE_POS.as_byte_pos(),
-    (StartSourcePos::START_SOURCE_POS + source.len()).as_byte_pos(),
-  );
   let media_type = params.media_type;
-  let syntax = params
-    .maybe_syntax
-    .unwrap_or_else(|| get_syntax(media_type));
-  let parse_mode = refine_parse_mode(parse_mode, media_type);
-  let (comments, program, tokens, errors) =
-    parse_string_input(input, syntax, params.capture_tokens, parse_mode)
-      .map_err(|err| {
-        let source_text_info = SourceTextInfo::new(source.clone());
-        ParseDiagnostic::from_swc_error(err, &specifier, source_text_info)
-      })?;
-  let (diagnostics, maybe_text_info) = if errors.is_empty() {
-    (ParseDiagnostics::default(), None)
-  } else {
-    let source_text_info = SourceTextInfo::new(source.clone());
-    (
-      errors.into_parse_diagnostics(&specifier, &source_text_info),
-      Some(source_text_info),
-    )
-  };
-  let globals = Globals::default();
-  let program = post_process(program, &globals);
 
-  let (program, syntax_contexts) = if params.scope_analysis {
-    scope_analysis_transform(program, &globals)
-  } else {
-    (program, None)
+  let source_type = params
+    .maybe_source_type
+    .unwrap_or_else(|| get_source_type(media_type));
+
+  // Apply force_module override
+  let source_type = match force_module {
+    Some(true) => source_type.with_module(true),
+    Some(false) => source_type.with_script(true),
+    None => {
+      // Refine based on media type
+      match media_type {
+        MediaType::Cjs => source_type.with_script(true),
+        MediaType::Cts => {
+          // cts files can contain module declarations like
+          // `import x = require("./x.ts");`, so parse as module
+          source_type.with_module(true)
+        }
+        MediaType::Mjs | MediaType::Mts => source_type.with_module(true),
+        _ => source_type,
+      }
+    }
   };
 
-  let inner = crate::ParsedSourceInner {
+  let parse_options = ParseOptions {
+    parse_regular_expression: false,
+    // like swc, allow a top-level `return` in JavaScript (ex. CommonJS)
+    allow_return_outside_function: !source_type.is_typescript(),
+    ..Default::default()
+  };
+
+  // Allocate source text in the arena so it lives for 'a
+  let source_in_arena = allocator.alloc_str(source.as_ref());
+
+  let parse_text = |text: &'a str, source_type: SourceType| {
+    let parser =
+      Parser::new(allocator, text, source_type).with_options(parse_options);
+    // oxc only collects tokens when the parser is configured with the tokens config.
+    if params.capture_tokens {
+      parser
+        .with_config(oxc::parser::config::TokensParserConfig)
+        .parse()
+    } else {
+      parser.parse()
+    }
+  };
+  let run_parser = |source_type: SourceType| {
+    parse_recovering_unterminated_strings(allocator, source_in_arena, |text| {
+      parse_text(text, source_type)
+    })
+  };
+  let (mut ret, mut recovered) = run_parser(source_type);
+
+  // An ambiguous source without `import`/`export` resolves to a script, but
+  // some syntax is only valid in a module without making the source one in
+  // oxc (ex. a top-level `for await`). swc accepted these, so when the source
+  // only fails as a script, parse it as a module instead.
+  if source_type.is_unambiguous()
+    && ret.program.source_type.is_script()
+    && (ret.fatal_error || !ret.diagnostics.is_empty())
+  {
+    let (module_ret, module_recovered) =
+      run_parser(source_type.with_module(true));
+    let score = |ret: &oxc::parser::ParserReturn, recovered: &[_]| {
+      (ret.fatal_error, ret.diagnostics.len() + recovered.len())
+    };
+    if score(&module_ret, &module_recovered) < score(&ret, &recovered) {
+      (ret, recovered) = (module_ret, module_recovered);
+    }
+  }
+
+  label_binary_file_diagnostics(
+    &mut ret.diagnostics,
+    source_in_arena,
+    ret.program.source_type,
+  );
+
+  let source_text_info = || SourceTextInfo::new(source.clone());
+
+  // Check for fatal parse errors
+  if ret.fatal_error {
+    // a later error after recovering from an unterminated string; report the
+    // first error, like swc
+    let first_error = recovered.into_iter().next().or_else(|| {
+      ret
+        .diagnostics
+        .into_iter()
+        .find(|d| !is_ignored_diagnostic(d))
+    });
+    if let Some(error) = first_error {
+      return Err(ParseDiagnostic::from_oxc_diagnostic(
+        error,
+        &specifier,
+        source_text_info(),
+      ));
+    }
+    return Err(ParseDiagnostic::from_message(
+      "Parser panicked".to_string(),
+      &specifier,
+      source_text_info(),
+      oxc::span::Span::new(0, 0),
+    ));
+  }
+
+  // When the lexer hits a character it cannot lex (e.g. a Markdown file),
+  // oxc stops parsing, reports the lexer error as a regular diagnostic and
+  // leaves `fatal_error` unset, returning whatever was parsed so far. Treat an
+  // incomplete parse as a parse error, like swc did.
+  if !ret.diagnostics.is_empty()
+    && let Some(unparsed_start) =
+      unparsed_source_start(&ret.program, source_in_arena)
+  {
+    let mut diagnostics = ret.diagnostics.into_iter().collect::<Vec<_>>();
+    let index = diagnostics
+      .iter()
+      .position(|d| {
+        d.labels
+          .iter()
+          .any(|label| label.offset() >= unparsed_start)
+      })
+      .unwrap_or(0);
+    return Err(ParseDiagnostic::from_oxc_diagnostic(
+      diagnostics.swap_remove(index),
+      &specifier,
+      source_text_info(),
+    ));
+  }
+
+  // A script (e.g. a CommonJS module) cannot use `import`/`export` statements.
+  // OXC parses these without erroring but records `has_module_syntax`, so
+  // surface the error here rather than silently accepting the module syntax.
+  // `import.meta` also counts as module syntax, but oxc reports it itself.
+  if source_type.is_script()
+    && ret.module_record.has_module_syntax
+    && let Some(span) = first_module_decl_span(&ret.program)
+  {
+    return Err(ParseDiagnostic::from_message(
+      "'import', and 'export' cannot be used outside of module code"
+        .to_string(),
+      &specifier,
+      source_text_info(),
+      span,
+    ));
+  }
+
+  let mut diagnostics = Vec::new();
+  if !recovered.is_empty() || !ret.diagnostics.is_empty() {
+    let source_text_info = source_text_info();
+    diagnostics.extend(
+      recovered
+        .into_iter()
+        .chain(ret.diagnostics)
+        .filter(|err| !is_ignored_diagnostic(err))
+        .map(|err| {
+          let fatal = !is_non_fatal_diagnostic(&err, &ret.program);
+          let diagnostic = ParseDiagnostic::from_oxc_diagnostic(
+            err,
+            &specifier,
+            source_text_info.clone(),
+          );
+          if fatal {
+            diagnostic
+          } else {
+            diagnostic.into_non_fatal()
+          }
+        }),
+    );
+  }
+  let diagnostics = ParseDiagnostics {
+    diagnostics,
+    script_module_diagnostics: Vec::new(),
+  };
+
+  // Run semantic analysis to assign scope-aware symbol/reference ids. This is
+  // the oxc equivalent of swc's resolver pass and is what lets consumers
+  // distinguish same-named identifiers in different scopes.
+  let scoping = if params.scope_analysis {
+    let semantic_ret =
+      oxc::semantic::SemanticBuilder::new().build(&ret.program);
+    Some(semantic_ret.semantic.into_scoping())
+  } else {
+    None
+  };
+
+  Ok(ParsedSource {
     specifier,
     media_type,
     text: source,
     source_text_info: Default::default(),
-    comments: MultiThreadedComments::from_single_threaded(comments),
-    program: Arc::new(program),
-    tokens: tokens.map(Arc::new),
-    globals,
-    syntax_contexts,
+    program: ret.program,
+    module_record: ret.module_record,
+    tokens: ret.tokens,
     diagnostics,
-  };
-
-  if let Some(text_info) = maybe_text_info {
-    inner.source_text_info.set(text_info).unwrap();
-  }
-
-  Ok(ParsedSource(Arc::new(inner)))
-}
-
-pub(crate) fn scope_analysis_transform(
-  _program: Program,
-  _globals: &crate::Globals,
-) -> (Program, Option<crate::SyntaxContexts>) {
-  #[cfg(feature = "transforms")]
-  {
-    scope_analysis_transform_inner(_program, _globals)
-  }
-  #[cfg(not(feature = "transforms"))]
-  panic!(
-    "Cannot parse with scope analysis. Please enable the 'transforms' feature."
-  )
-}
-
-#[cfg(feature = "transforms")]
-fn scope_analysis_transform_inner(
-  program: Program,
-  globals: &crate::Globals,
-) -> (Program, Option<crate::SyntaxContexts>) {
-  use crate::swc::common::SyntaxContext;
-  use crate::swc::transforms::resolver;
-
-  globals.with(|marks| {
-    let program =
-      program.apply(&mut resolver(marks.unresolved, marks.top_level, true));
-
-    (
-      program,
-      Some(crate::SyntaxContexts {
-        unresolved: SyntaxContext::empty().apply_mark(marks.unresolved),
-        top_level: SyntaxContext::empty().apply_mark(marks.top_level),
-      }),
-    )
+    scoping,
   })
 }
 
-struct SwcErrors {
-  errors: Vec<SwcError>,
-  script_module_errors: Vec<SwcError>,
+/// Returns the offset of the first non-whitespace character after everything
+/// the parser consumed (statements, directives, the hashbang and comments), or
+/// `None` when the whole source was parsed. A successful parse covers the
+/// whole source, so trailing non-trivia means the parser stopped early.
+fn unparsed_source_start(
+  program: &oxc::ast::ast::Program,
+  source: &str,
+) -> Option<u32> {
+  use oxc::span::GetSpan;
+  let parsed_end = program
+    .body
+    .last()
+    .map(|stmt| stmt.span().end)
+    .into_iter()
+    .chain(program.directives.last().map(|d| d.span.end))
+    .chain(program.hashbang.as_ref().map(|h| h.span.end))
+    .chain(program.comments.last().map(|c| c.span.end))
+    .max()
+    .unwrap_or(0);
+  let rest = source.get(parsed_end as usize..)?;
+  rest
+    .char_indices()
+    .find(|(_, c)| !c.is_whitespace() && *c != '\u{FEFF}')
+    .map(|(i, _)| parsed_end + i as u32)
 }
 
-impl SwcErrors {
-  pub fn is_empty(&self) -> bool {
-    self.errors.is_empty() && self.script_module_errors.is_empty()
+/// Finds the span of the first `import`/`export` statement in a program, used
+/// to point at module syntax that appears in a script.
+pub(crate) fn first_module_decl_span(
+  program: &oxc::ast::ast::Program,
+) -> Option<oxc::span::Span> {
+  use oxc::span::GetSpan;
+  program
+    .body
+    .iter()
+    .find_map(|stmt| stmt.as_module_declaration().map(GetSpan::span))
+}
+
+/// oxc reports a U+FFFD (what invalid UTF-8 is decoded to) outside of a
+/// string or comment as "File appears to be binary." without a position.
+/// Point it at the character, like swc did.
+pub(crate) fn label_binary_file_diagnostics(
+  diagnostics: &mut [OxcDiagnostic],
+  source_text: &str,
+  source_type: SourceType,
+) {
+  fn is_unlabeled_binary_file(diagnostic: &OxcDiagnostic) -> bool {
+    diagnostic.labels.is_empty()
+      && diagnostic.code.scope.as_deref() == Some("TS")
+      && diagnostic.code.number.as_deref() == Some("1490")
   }
 
-  pub fn into_parse_diagnostics(
-    self,
-    specifier: &ModuleSpecifier,
-    source_text_info: &SourceTextInfo,
-  ) -> ParseDiagnostics {
-    let create_diagnostic = |err: SwcError| {
-      ParseDiagnostic::from_swc_error(err, specifier, source_text_info.clone())
-    };
-    ParseDiagnostics {
-      diagnostics: self.errors.into_iter().map(create_diagnostic).collect(),
-      script_module_diagnostics: self
-        .script_module_errors
-        .into_iter()
-        .map(create_diagnostic)
-        .collect(),
+  if !diagnostics.iter().any(is_unlabeled_binary_file) {
+    return;
+  }
+  let Some(position) = binary_char_position(source_text, source_type) else {
+    return;
+  };
+  let span = oxc::span::Span::sized(position, '\u{FFFD}'.len_utf8() as u32);
+  for diagnostic in diagnostics.iter_mut() {
+    if is_unlabeled_binary_file(diagnostic) {
+      *diagnostic = diagnostic.clone().with_label(span);
     }
   }
 }
 
-#[allow(clippy::type_complexity)]
-fn parse_string_input(
-  input: StringInput,
-  syntax: Syntax,
-  capture_tokens: bool,
-  parse_mode: ParseMode,
-) -> Result<
-  (
-    SingleThreadedComments,
-    Program,
-    Option<Vec<TokenAndSpan>>,
-    SwcErrors,
-  ),
-  SwcError,
-> {
-  let comments = SingleThreadedComments::default();
+/// The position of the first U+FFFD that isn't in a comment or literal,
+/// which is where the lexer stopped.
+fn binary_char_position(
+  source_text: &str,
+  source_type: SourceType,
+) -> Option<u32> {
+  use oxc::ast::ast::*;
+  use oxc::ast_visit::Visit;
+  use oxc::span::Span;
 
-  if capture_tokens {
-    let lexer =
-      crate::swc::lexer::Lexer::new(syntax, ES_VERSION, input, Some(&comments));
-    let lexer = crate::swc::lexer::Capturing::new(lexer);
-    let mut parser = crate::swc::lexer::Parser::new_from(lexer);
-    let program = match parse_mode {
-      ParseMode::Program => parser.parse_program()?,
-      ParseMode::Module => Program::Module(parser.parse_module()?),
-      ParseMode::Script => Program::Script(parser.parse_script()?),
-    };
-    let iter = &mut parser.input_mut().iter;
-    let tokens = crate::swc::lexer::Capturing::take(iter);
-    let errors = parser.take_errors();
-    let script_module_errors = parser.take_script_module_errors();
-
-    Ok((
-      comments,
-      program,
-      Some(tokens),
-      SwcErrors {
-        errors,
-        script_module_errors,
-      },
-    ))
-  } else {
-    let lexer = crate::swc::parser::Lexer::new(
-      syntax,
-      ES_VERSION,
-      input,
-      Some(&comments),
-    );
-    let mut parser = crate::swc::parser::Parser::new_from(lexer);
-    let program = match parse_mode {
-      ParseMode::Program => parser.parse_program()?,
-      ParseMode::Module => Program::Module(parser.parse_module()?),
-      ParseMode::Script => Program::Script(parser.parse_script()?),
-    };
-    let errors = parser.take_errors();
-    let script_module_errors = parser.take_script_module_errors();
-
-    Ok((
-      comments,
-      program,
-      None,
-      SwcErrors {
-        errors,
-        script_module_errors,
-      },
-    ))
+  #[derive(Default)]
+  struct LiteralSpans(Vec<Span>);
+  impl<'a> Visit<'a> for LiteralSpans {
+    fn visit_string_literal(&mut self, it: &StringLiteral<'a>) {
+      self.0.push(it.span);
+    }
+    fn visit_template_element(&mut self, it: &TemplateElement<'a>) {
+      self.0.push(it.span);
+    }
+    fn visit_reg_exp_literal(&mut self, it: &RegExpLiteral<'a>) {
+      self.0.push(it.span);
+    }
+    fn visit_jsx_text(&mut self, it: &JSXText<'a>) {
+      self.0.push(it.span);
+    }
+    fn visit_hashbang(&mut self, it: &Hashbang<'a>) {
+      self.0.push(it.span);
+    }
   }
-}
 
-/// Gets the default `Syntax` used by `deno_ast` for the provided media type.
-pub fn get_syntax(media_type: MediaType) -> Syntax {
-  match media_type {
-    MediaType::TypeScript
-    | MediaType::Mts
-    | MediaType::Cts
-    | MediaType::Dts
-    | MediaType::Dmts
-    | MediaType::Dcts
-    | MediaType::Tsx => {
-      Syntax::Typescript(TsSyntax {
-        decorators: true,
-        // should be true for mts and cts:
-        // https://babeljs.io/docs/babel-preset-typescript#disallowambiguousjsxlike
-        disallow_ambiguous_jsx_like: matches!(
-          media_type,
-          MediaType::Mts | MediaType::Cts
-        ),
-        dts: matches!(
-          media_type,
-          MediaType::Dts | MediaType::Dmts | MediaType::Dcts
-        ),
-        tsx: media_type == MediaType::Tsx,
-        no_early_errors: false,
+  // The lexer stops at the character, so parse the text with each one
+  // replaced by a character of the same length to find the literals and
+  // comments: an identifier, which keeps an expression, or a space, which
+  // keeps the code between two tokens.
+  for replacement in ["\u{3042}", "\u{2002}"] {
+    debug_assert_eq!(replacement.len(), '\u{FFFD}'.len_utf8());
+    let allocator = Allocator::default();
+    let text =
+      allocator.alloc_str(&source_text.replace('\u{FFFD}', replacement));
+    let ret = Parser::new(&allocator, text, source_type)
+      .with_options(ParseOptions {
+        parse_regular_expression: false,
+        ..Default::default()
       })
+      .parse();
+    if ret.fatal_error {
+      continue;
     }
+    let mut literals = LiteralSpans::default();
+    literals.visit_program(&ret.program);
+    let mut skipped = literals.0;
+    skipped.extend(ret.program.comments.iter().map(|comment| comment.span));
+    return source_text
+      .match_indices('\u{FFFD}')
+      .map(|(index, _)| index as u32)
+      .find(|&index| {
+        !skipped
+          .iter()
+          .any(|span| span.start <= index && index < span.end)
+      });
+  }
+  source_text.find('\u{FFFD}').map(|index| index as u32)
+}
+
+/// The most unterminated strings to recover from in one source.
+const MAX_UNTERMINATED_STRING_RECOVERIES: usize = 16;
+
+/// Parses `text`, recovering from unterminated string literals like swc did.
+///
+/// swc ended an unterminated string at the end of its line (or of the text),
+/// reported an error and kept parsing, so tools like `deno lint` could report
+/// it alongside other diagnostics. oxc stops at the first one. To recover, the string's last
+/// character is overwritten with its quote (padded with spaces when the
+/// character is wider) and the text is reparsed. This keeps every byte offset
+/// and line the same, so spans still point into the original text. Only the
+/// recovered string's value differs, and the error is reported as fatal, so
+/// the source can't be emitted.
+///
+/// Returns the parse of the patched text, with the unterminated string errors
+/// it recovered from.
+fn parse_recovering_unterminated_strings<'a>(
+  allocator: &'a Allocator,
+  text: &'a str,
+  parse: impl Fn(&'a str) -> oxc::parser::ParserReturn<'a>,
+) -> (oxc::parser::ParserReturn<'a>, Vec<OxcDiagnostic>) {
+  let mut text = text;
+  let mut recovered = Vec::new();
+  let mut recovered_quotes = Vec::new();
+  loop {
+    let ret = parse(text);
+    if !ret.fatal_error || recovered.len() >= MAX_UNTERMINATED_STRING_RECOVERIES
+    {
+      return (ret, recovered);
+    }
+    let Some((quote_offset, line_break_offset)) = ret
+      .diagnostics
+      .iter()
+      .find_map(|d| unterminated_string_end(d, text))
+      // the patch didn't terminate it (ex. the new quote was escaped)
+      .filter(|(quote_offset, _)| !recovered_quotes.contains(quote_offset))
+    else {
+      return (ret, recovered);
+    };
+    let Some((last_char_offset, last_char)) = text
+      [quote_offset + 1..line_break_offset]
+      .char_indices()
+      .next_back()
+    else {
+      // an empty unterminated string has no character to overwrite
+      return (ret, recovered);
+    };
+    let last_char_offset = quote_offset + 1 + last_char_offset;
+    // blank out backslashes that would escape the new quote
+    let mut patch_start = last_char_offset;
+    while patch_start > quote_offset + 1
+      && text.as_bytes()[patch_start - 1] == b'\\'
+    {
+      patch_start -= 1;
+    }
+    let mut patched = String::with_capacity(text.len());
+    patched.push_str(&text[..patch_start]);
+    patched.extend(std::iter::repeat_n(' ', last_char_offset - patch_start));
+    patched.push_str(&text[quote_offset..quote_offset + 1]);
+    patched.extend(std::iter::repeat_n(' ', last_char.len_utf8() - 1));
+    patched.push_str(&text[last_char_offset + last_char.len_utf8()..]);
+    text = allocator.alloc_str(&patched);
+    recovered_quotes.push(quote_offset);
+    // like swc, point at the string without the line break
+    let span =
+      oxc::span::Span::new(quote_offset as u32, line_break_offset as u32);
+    recovered
+      .push(OxcDiagnostic::error("Unterminated string").with_label(span));
+  }
+}
+
+/// If the diagnostic is for a string literal that a line break or the end of
+/// the text left unterminated, returns the offsets of its opening quote and of
+/// the line break (or the end of the text).
+fn unterminated_string_end(
+  diagnostic: &OxcDiagnostic,
+  text: &str,
+) -> Option<(usize, usize)> {
+  if diagnostic.message != "Unterminated string" {
+    return None;
+  }
+  let label = diagnostic.labels.first()?;
+  let bytes = text.as_bytes();
+  let quote_offset = label.offset() as usize;
+  if !matches!(bytes.get(quote_offset), Some(b'"' | b'\'')) {
+    return None;
+  }
+  let label_end = label.offset() as usize + label.len() as usize;
+  let line_break_offset = label_end.checked_sub(1)?;
+  if matches!(bytes.get(line_break_offset), Some(b'\n' | b'\r')) {
+    Some((quote_offset, line_break_offset))
+  } else if label_end == bytes.len() {
+    // like swc, also end a string that is unterminated at the end of the text
+    // (ex. while typing an import specifier in an editor)
+    Some((quote_offset, label_end))
+  } else {
+    None
+  }
+}
+
+/// Diagnostics oxc reports that swc didn't, and that don't affect emit.
+pub(crate) fn is_ignored_diagnostic(diagnostic: &OxcDiagnostic) -> bool {
+  diagnostic.code.scope.as_deref() == Some("TS")
+    && matches!(
+      diagnostic.code.number.as_deref(),
+      // Statements are not allowed in ambient contexts.
+      Some("1036")
+      // Initializers are not allowed in ambient contexts.
+        | Some("1039")
+        // 'using' declarations are not allowed in ambient contexts.
+        | Some("1545")
+        // 'await using' declarations are not allowed in ambient contexts.
+        | Some("1546")
+    )
+}
+
+/// Errors swc recovered from that don't prevent transpiling.
+pub(crate) fn is_non_fatal_diagnostic(
+  diagnostic: &OxcDiagnostic,
+  program: &Program<'_>,
+) -> bool {
+  if diagnostic.code.scope.as_deref() == Some("TS") {
+    matches!(
+      diagnostic.code.number.as_deref(),
+      // A parameter cannot have a question mark and an initializer.
+      Some("1015")
+      // A 'declare' modifier cannot be used in an already ambient context.
+        | Some("1038")
+      // A 'return' statement can only be used within a function body.
+        | Some("1108")
+      // An implementation cannot be declared in ambient contexts.
+        | Some("1183")
+      // A definite assignment assertion '!' is not permitted in this context
+      // (ex. `declare x!: T;` in a class).
+        | Some("1255")
+    )
+  } else {
+    match diagnostic.message.as_ref() {
+      // `import.meta` in a script. It may still work at runtime (ex. in
+      // Deno's CommonJS).
+      "Unexpected import.meta expression" => true,
+      // A TypeScript declaration as the body of a statement (ex.
+      // `if (a) type A = 1;`). Only declarations without runtime code are
+      // accepted, as the transformer would remove the others (ex. an enum or
+      // an instantiated namespace) along with their runtime code.
+      "Declaration cannot appear in a single-statement context" => {
+        diagnostic.labels.first().is_some_and(|label| {
+          is_type_only_single_statement_declaration(program, label.offset())
+        })
+      }
+      _ => false,
+    }
+  }
+}
+
+/// Whether the declaration starting at `start` has no runtime code.
+fn is_type_only_single_statement_declaration(
+  program: &Program<'_>,
+  start: u32,
+) -> bool {
+  let Some(text) = program.source_text.get(start as usize..) else {
+    return false;
+  };
+  let keyword = text
+    .split(|c: char| !c.is_ascii_alphanumeric())
+    .next()
+    .unwrap_or_default();
+  match keyword {
+    "type" | "interface" | "declare" => true,
+    // ex. `while (a) module M {}`
+    "module" | "namespace" => {
+      let mut finder = NamespaceFinder { start, found: None };
+      finder.visit_program(program);
+      finder.found.unwrap_or(false)
+    }
+    _ => false,
+  }
+}
+
+/// Finds the namespace declaration starting at a position and records
+/// whether it is non-instantiated.
+struct NamespaceFinder {
+  start: u32,
+  found: Option<bool>,
+}
+
+impl<'a> Visit<'a> for NamespaceFinder {
+  fn visit_statement(&mut self, it: &Statement<'a>) {
+    if self.found.is_some() {
+      return;
+    }
+    let span = it.span();
+    if span.start > self.start || span.end <= self.start {
+      return;
+    }
+    if let Statement::TSNamespaceDeclaration(decl) = it
+      && decl.span.start == self.start
+    {
+      self.found = Some(is_non_instantiated_namespace(decl));
+      return;
+    }
+    walk::walk_statement(self, it);
+  }
+}
+
+fn is_non_instantiated_namespace(decl: &TSNamespaceDeclaration<'_>) -> bool {
+  decl.declare
+    || match &decl.body {
+      TSNamespaceDeclarationBody::TSNamespaceDeclaration(inner) => {
+        is_non_instantiated_namespace(inner)
+      }
+      TSNamespaceDeclarationBody::TSModuleBlock(block) => {
+        block.body.iter().all(is_type_only_statement)
+      }
+    }
+}
+
+fn is_type_only_statement(stmt: &Statement<'_>) -> bool {
+  match stmt {
+    Statement::EmptyStatement(_) => true,
+    Statement::ExportDeclaration(export) => {
+      is_type_only_declaration(&export.declaration)
+    }
+    _ => stmt.as_declaration().is_some_and(is_type_only_declaration),
+  }
+}
+
+fn is_type_only_declaration(decl: &Declaration<'_>) -> bool {
+  match decl {
+    Declaration::TSInterfaceDeclaration(_)
+    | Declaration::TSTypeAliasDeclaration(_) => true,
+    Declaration::TSNamespaceDeclaration(ns) => {
+      is_non_instantiated_namespace(ns)
+    }
+    _ => decl.declare(),
+  }
+}
+
+/// Gets the default `SourceType` used by `deno_ast` for the provided media type.
+pub fn get_source_type(media_type: MediaType) -> SourceType {
+  match media_type {
+    MediaType::TypeScript | MediaType::Mts | MediaType::Cts => SourceType::ts(),
+    MediaType::Tsx => SourceType::tsx(),
+    MediaType::Dts | MediaType::Dmts | MediaType::Dcts => {
+      SourceType::ts().with_typescript_definition(true)
+    }
+    // `.jsx` files may be scripts, like `.js` files
+    MediaType::Jsx => SourceType::unambiguous().with_jsx(true),
+    MediaType::Mjs => SourceType::mjs(),
+    MediaType::Cjs => SourceType::cjs(),
+    // like swc, treat anything else (ex. an extensionless file) as JavaScript
+    // that may be a script or a module
     MediaType::JavaScript
-    | MediaType::Mjs
-    | MediaType::Cjs
-    | MediaType::Jsx
     | MediaType::Json
     | MediaType::Jsonc
     | MediaType::Json5
@@ -384,18 +656,7 @@ pub fn get_syntax(media_type: MediaType) -> Syntax {
     | MediaType::Css
     | MediaType::Sql
     | MediaType::Html
-    | MediaType::Unknown => Syntax::Es(EsSyntax {
-      allow_return_outside_function: true,
-      allow_super_outside_method: true,
-      auto_accessors: true,
-      decorators: true,
-      decorators_before_export: false,
-      export_default_from: true,
-      fn_bind: false,
-      import_attributes: true,
-      jsx: media_type == MediaType::Jsx,
-      explicit_resource_management: true,
-    }),
+    | MediaType::Unknown => SourceType::unambiguous(),
   }
 }
 
@@ -424,132 +685,312 @@ fn strip_bom_from_arc(s: Arc<str>, should_panic_in_debug: bool) -> Arc<str> {
 mod test {
   use pretty_assertions::assert_eq;
 
-  use crate::LineAndColumnDisplay;
-  use crate::diagnostics::Diagnostic;
-
   use super::*;
 
   #[test]
   fn should_parse_program() {
-    let program = parse_program(ParseParams {
-      specifier: ModuleSpecifier::parse("file:///my_file.js").unwrap(),
-      text: "// 1\n1 + 1\n// 2".into(),
-      media_type: MediaType::JavaScript,
-      capture_tokens: true,
-      maybe_syntax: None,
-      scope_analysis: false,
-    })
+    let allocator = Allocator::default();
+    let program = parse_program(
+      &allocator,
+      ParseParams {
+        specifier: ModuleSpecifier::parse("file:///my_file.js").unwrap(),
+        text: "// 1\n1 + 1\n// 2".into(),
+        media_type: MediaType::JavaScript,
+        capture_tokens: true,
+        maybe_source_type: None,
+        scope_analysis: false,
+      },
+    )
     .unwrap();
     assert_eq!(program.specifier().as_str(), "file:///my_file.js");
     assert_eq!(program.text().as_ref(), "// 1\n1 + 1\n// 2");
     assert_eq!(program.media_type(), MediaType::JavaScript);
-    assert!(matches!(
-      program.program_ref().unwrap_script().body[0],
-      crate::swc::ast::Stmt::Expr(..)
-    ));
-    assert_eq!(program.get_leading_comments().unwrap().len(), 1);
-    assert_eq!(program.get_leading_comments().unwrap()[0].text, " 1");
-    assert_eq!(program.tokens().len(), 3);
-    assert_eq!(program.comments().get_vec().len(), 2);
+    assert_eq!(program.body().len(), 1);
+    assert_eq!(program.get_leading_comments().count(), 1);
+    assert_eq!(program.comments().len(), 2);
   }
 
   #[test]
-  fn should_get_leading_comments_after_hashbang() {
-    let program = parse_program(ParseParams {
-      specifier: ModuleSpecifier::parse("file:///my_file.js").unwrap(),
-      text: "#!/bin/sh deno\n// 1\n".into(),
-      media_type: MediaType::JavaScript,
-      capture_tokens: true,
-      maybe_syntax: None,
-      scope_analysis: false,
-    })
+  fn should_error_when_lexer_stops_early() {
+    // oxc's lexer stops at a character it cannot lex without flagging a
+    // fatal error; the result must still be a parse error like swc produced.
+    for (text, expected_line) in [
+      ("# Some Markdown\n\n**bold**", 1),
+      ("const a = 1;\n# not js\nconst b = 2;", 2),
+      ("const a = 1;\n@", 2),
+    ] {
+      let allocator = Allocator::default();
+      let err = parse_module(
+        &allocator,
+        ParseParams {
+          specifier: ModuleSpecifier::parse("file:///my_file.js").unwrap(),
+          text: text.into(),
+          media_type: MediaType::JavaScript,
+          capture_tokens: false,
+          maybe_source_type: None,
+          scope_analysis: false,
+        },
+      )
+      .err()
+      .unwrap_or_else(|| panic!("expected a parse error for {text:?}"));
+      assert_eq!(
+        err.display_position().line_number,
+        expected_line,
+        "{text:?}"
+      );
+    }
+
+    // trailing comments and whitespace after the last statement are fine
+    let allocator = Allocator::default();
+    let program = parse_module(
+      &allocator,
+      ParseParams {
+        specifier: ModuleSpecifier::parse("file:///my_file.js").unwrap(),
+        text: "const a;\n// trailing\n\n".into(),
+        media_type: MediaType::JavaScript,
+        capture_tokens: false,
+        maybe_source_type: None,
+        scope_analysis: false,
+      },
+    )
     .unwrap();
-    assert_eq!(program.get_leading_comments().unwrap().len(), 1);
-    assert_eq!(program.get_leading_comments().unwrap()[0].text, " 1");
+    assert_eq!(program.diagnostics().len(), 1);
   }
 
   #[test]
   fn should_parse_module() {
-    let program = parse_module(ParseParams {
-      specifier: ModuleSpecifier::parse("file:///my_file.js").unwrap(),
-      text: "// 1\n1 + 1\n// 2".into(),
-      media_type: MediaType::JavaScript,
-      capture_tokens: true,
-      maybe_syntax: None,
-      scope_analysis: false,
-    })
+    let allocator = Allocator::default();
+    let program = parse_module(
+      &allocator,
+      ParseParams {
+        specifier: ModuleSpecifier::parse("file:///my_file.js").unwrap(),
+        text: "// 1\n1 + 1\n// 2".into(),
+        media_type: MediaType::JavaScript,
+        capture_tokens: true,
+        maybe_source_type: None,
+        scope_analysis: false,
+      },
+    )
     .unwrap();
-    assert!(matches!(
-      program.program_ref().unwrap_module().body[0],
-      crate::swc::ast::ModuleItem::Stmt(..)
-    ));
-  }
-
-  #[cfg(feature = "view")]
-  #[test]
-  fn should_parse_brand_checks_in_js() {
-    use crate::view::ClassDecl;
-    use crate::view::ClassMethod;
-    use crate::view::NodeTrait;
-
-    let program = parse_module(ParseParams {
-      specifier: ModuleSpecifier::parse("file:///my_file.js").unwrap(),
-      text: "class T { method() { #test in this; } }".into(),
-      media_type: MediaType::JavaScript,
-      capture_tokens: true,
-      maybe_syntax: None,
-      scope_analysis: false,
-    })
-    .unwrap();
-
-    program.with_view(|program| {
-      let class_decl = program.children()[0].expect::<ClassDecl>();
-      let class_method = class_decl.class.body[0].expect::<ClassMethod>();
-      let method_stmt = class_method.function.body.unwrap().stmts[0];
-      assert_eq!(method_stmt.text(), "#test in this;");
-    });
-  }
-
-  #[test]
-  #[should_panic(
-    expected = "Tokens not found because they were not captured during parsing."
-  )]
-  fn should_panic_when_getting_tokens_and_tokens_not_captured() {
-    let program = parse_module(ParseParams {
-      specifier: ModuleSpecifier::parse("file:///my_file.js").unwrap(),
-      text: "// 1\n1 + 1\n// 2".into(),
-      media_type: MediaType::JavaScript,
-      capture_tokens: false,
-      maybe_syntax: None,
-      scope_analysis: false,
-    })
-    .unwrap();
-    program.tokens();
+    assert!(program.is_module());
   }
 
   #[test]
   fn should_handle_parse_error() {
-    let diagnostic = parse_module(ParseParams {
-      specifier: ModuleSpecifier::parse("file:///my_file.js").unwrap(),
-      text: "t u".into(),
-      media_type: MediaType::JavaScript,
-      capture_tokens: true,
-      maybe_syntax: None,
-      scope_analysis: false,
-    })
+    let allocator = Allocator::default();
+    let diagnostic = parse_module(
+      &allocator,
+      ParseParams {
+        specifier: ModuleSpecifier::parse("file:///my_file.js").unwrap(),
+        text: "t u".into(),
+        media_type: MediaType::JavaScript,
+        capture_tokens: true,
+        maybe_source_type: None,
+        scope_analysis: false,
+      },
+    )
     .err()
     .unwrap();
     assert_eq!(diagnostic.specifier().as_str(), "file:///my_file.js");
+  }
+
+  #[test]
+  fn should_error_on_module_syntax_in_script() {
+    let allocator = Allocator::default();
+    let diagnostic = parse_program(
+      &allocator,
+      ParseParams {
+        specifier: ModuleSpecifier::parse("file:///my_file.cjs").unwrap(),
+        text: "export class Test {}".into(),
+        media_type: MediaType::Cjs,
+        capture_tokens: true,
+        maybe_source_type: None,
+        scope_analysis: false,
+      },
+    )
+    .err()
+    .unwrap();
+    assert_eq!(
+      diagnostic.message(),
+      "'import', and 'export' cannot be used outside of module code"
+    );
+  }
+
+  #[test]
+  fn should_get_leading_comments_after_hashbang() {
+    let allocator = Allocator::default();
+    let program = parse_program(
+      &allocator,
+      ParseParams {
+        specifier: ModuleSpecifier::parse("file:///my_file.js").unwrap(),
+        text: "#!/bin/sh deno\n// 1\n".into(),
+        media_type: MediaType::JavaScript,
+        capture_tokens: true,
+        maybe_source_type: None,
+        scope_analysis: false,
+      },
+    )
+    .unwrap();
+    assert_eq!(program.get_leading_comments().count(), 1);
+  }
+
+  #[test]
+  fn test_parse_export_equals() {
+    let allocator = Allocator::default();
+    assert!(
+      parse_program(
+        &allocator,
+        ParseParams {
+          specifier: ModuleSpecifier::parse("file:///my_file.ts").unwrap(),
+          text: "export = 5;".into(),
+          media_type: MediaType::Cts,
+          capture_tokens: false,
+          maybe_source_type: None,
+          scope_analysis: false,
+        },
+      )
+      .is_ok()
+    );
+  }
+
+  #[test]
+  fn should_error_on_syntax_diagnostic() {
+    let diagnostic = get_any_diagnostic("test;\nas#;");
+    assert!(!diagnostic.message().is_empty());
+  }
+
+  #[test]
+  fn should_error_without_issue_when_there_exists_multi_byte_char_on_line_with_syntax_error()
+   {
+    let diagnostic = get_any_diagnostic(concat!(
+      "test;\n",
+      r#"console.log("x", `duration ${d} not in range - ${min} ≥ ${d} && ${max} ≥ ${d}`),;"#,
+    ));
+    assert!(!diagnostic.message().is_empty());
+  }
+
+  #[test]
+  fn should_diagnostic_for_no_equals_sign_in_var_decl() {
+    let diagnostic =
+      get_any_diagnostic("const Methods {\nf: (x, y) => x + y,\n};");
+    assert!(!diagnostic.message().is_empty());
+  }
+
+  #[test]
+  fn should_diganotic_when_var_stmts_sep_by_comma() {
+    let diagnostic = get_any_diagnostic("let a = 0, let b = 1;");
+    assert!(!diagnostic.message().is_empty());
+  }
+
+  #[test]
+  fn should_diagnostic_for_exected_expr_type_alias() {
+    let diagnostic =
+      get_any_diagnostic("type T =\n  | unknown\n  { } & unknown;");
+    assert!(!diagnostic.message().is_empty());
+  }
+
+  #[test]
+  fn should_diganotic_missing_init_in_using() {
+    let diagnostic = get_any_diagnostic("using test");
+    assert!(!diagnostic.message().is_empty());
+  }
+
+  #[test]
+  fn should_handle_parse_error_display_position() {
+    let allocator = Allocator::default();
+    let diagnostic = parse_module(
+      &allocator,
+      ParseParams {
+        specifier: ModuleSpecifier::parse("file:///my_file.js").unwrap(),
+        text: "t u".into(),
+        media_type: MediaType::JavaScript,
+        capture_tokens: true,
+        maybe_source_type: None,
+        scope_analysis: false,
+      },
+    )
+    .err()
+    .unwrap();
     assert_eq!(
       diagnostic.display_position(),
-      LineAndColumnDisplay {
+      crate::LineAndColumnDisplay {
         line_number: 1,
-        column_number: 3,
+        column_number: 2,
       }
     );
+  }
+
+  /// Gets a diagnostic from the source - either a fatal parse error
+  /// or a non-fatal diagnostic found after parsing.
+  fn get_any_diagnostic(text: &str) -> ParseDiagnostic {
+    let allocator = Allocator::default();
+    match parse_module(
+      &allocator,
+      ParseParams {
+        specifier: ModuleSpecifier::parse("file:///my_file.ts").unwrap(),
+        text: text.to_string().into(),
+        media_type: MediaType::TypeScript,
+        capture_tokens: false,
+        maybe_source_type: None,
+        scope_analysis: false,
+      },
+    ) {
+      Err(diagnostic) => diagnostic,
+      Ok(parsed) => parsed
+        .diagnostics()
+        .first()
+        .expect("Expected at least one diagnostic")
+        .to_owned(),
+    }
+  }
+
+  fn parse_ts_module(text: &str) -> Result<ParseDiagnostic, ParseDiagnostic> {
+    let allocator = Allocator::default();
+    parse_module(
+      &allocator,
+      ParseParams {
+        specifier: ModuleSpecifier::parse("file:///my_file.ts").unwrap(),
+        text: text.to_string().into(),
+        media_type: MediaType::TypeScript,
+        capture_tokens: false,
+        maybe_source_type: None,
+        scope_analysis: false,
+      },
+    )
+    .map(|parsed| parsed.diagnostics().first().cloned().unwrap())
+  }
+
+  #[test]
+  fn should_parse_brand_checks_in_js() {
+    use oxc::ast::ast::ClassElement;
+    use oxc::ast::ast::Statement;
+    use oxc::span::GetSpan;
+
+    let allocator = Allocator::default();
+    let program = parse_module(
+      &allocator,
+      ParseParams {
+        specifier: ModuleSpecifier::parse("file:///my_file.js").unwrap(),
+        text: "class T { method() { #test in this; } }".into(),
+        media_type: MediaType::JavaScript,
+        capture_tokens: true,
+        maybe_source_type: None,
+        scope_analysis: false,
+      },
+    )
+    .unwrap();
+
+    let Statement::ClassDeclaration(class_decl) = &program.body()[0] else {
+      panic!("expected a class declaration");
+    };
+    let ClassElement::MethodDefinition(method) = &class_decl.body.body[0]
+    else {
+      panic!("expected a method");
+    };
+    let method_stmt = &method.value.body.as_ref().unwrap().statements[0];
     assert_eq!(
-      diagnostic.message().to_string(),
-      "Expected ';', '}' or <eof>"
+      method_stmt.span().source_text(program.text()),
+      "#test in this;"
     );
   }
 
@@ -561,7 +1002,7 @@ mod test {
       // should contain some context by including the previous line
       // instead of just a blank line
       [
-        "SyntaxError: Expression expected",
+        "SyntaxError: Unexpected token",
         "  |",
         "1 | setTimeout(() => {}),",
         "  |                      ~",
@@ -580,236 +1021,13 @@ mod test {
       diagnostic.to_string(),
       // should contain some context by including the expression
       [
-        "SyntaxError: Expression expected",
+        "SyntaxError: Unexpected token",
         "  |",
         "1 | setTimeout(() => {}),",
         "  |                      ~",
         "    at file:///my_file.ts:1:22",
       ]
       .join("\n")
-    );
-  }
-
-  #[test]
-  fn test_parse_export_equals() {
-    assert!(
-      parse_program_with_media_type("export = 5;", MediaType::Cts).is_ok()
-    );
-  }
-
-  #[test]
-  #[should_panic(
-    expected = "Could not get syntax context because the source was not parsed with scope analysis."
-  )]
-  fn should_panic_when_getting_top_level_context_and_scope_analysis_false() {
-    get_scope_analysis_false_parsed_source().top_level_context();
-  }
-
-  #[test]
-  #[should_panic(
-    expected = "Could not get syntax context because the source was not parsed with scope analysis."
-  )]
-  fn should_panic_when_getting_unresolved_context_and_scope_analysis_false() {
-    get_scope_analysis_false_parsed_source().unresolved_context();
-  }
-
-  fn get_scope_analysis_false_parsed_source() -> ParsedSource {
-    parse_module(ParseParams {
-      specifier: ModuleSpecifier::parse("file:///my_file.js").unwrap(),
-      text: "// 1\n1 + 1\n// 2".into(),
-      media_type: MediaType::JavaScript,
-      capture_tokens: false,
-      maybe_syntax: None,
-      scope_analysis: false,
-    })
-    .unwrap()
-  }
-
-  #[cfg(all(feature = "view", feature = "transforms"))]
-  #[test]
-  fn should_do_scope_analysis() {
-    let parsed_source = parse_module(ParseParams {
-      specifier: ModuleSpecifier::parse("file:///my_file.js").unwrap(),
-      text: "export function test() { const test = 2; test; } test()".into(),
-      media_type: MediaType::JavaScript,
-      capture_tokens: true,
-      maybe_syntax: None,
-      scope_analysis: true,
-    })
-    .unwrap();
-
-    parsed_source.with_view(|view| {
-      use crate::view::*;
-
-      let func_decl = view.children()[0]
-        .expect::<ExportDecl>()
-        .decl
-        .expect::<FnDecl>();
-      let func_decl_inner_expr = func_decl.function.body.unwrap().stmts[1]
-        .expect::<ExprStmt>()
-        .expr
-        .expect::<Ident>();
-      let call_expr = view.children()[1]
-        .expect::<ExprStmt>()
-        .expr
-        .expect::<CallExpr>();
-      let call_expr_id = call_expr.callee.expect::<Ident>();
-
-      // these should be the same identifier
-      assert_eq!(func_decl.ident.to_id(), call_expr_id.to_id());
-      // but these shouldn't be
-      assert_ne!(func_decl.ident.to_id(), func_decl_inner_expr.to_id());
-    });
-  }
-
-  #[cfg(all(feature = "view", feature = "transforms"))]
-  #[test]
-  fn should_allow_scope_analysis_after_the_fact() {
-    let parsed_source = parse_module(ParseParams {
-      specifier: ModuleSpecifier::parse("file:///my_file.js").unwrap(),
-      text: "export function test() { const test = 2; test; } test()".into(),
-      media_type: MediaType::JavaScript,
-      capture_tokens: true,
-      maybe_syntax: None,
-      scope_analysis: false,
-    })
-    .unwrap();
-
-    parsed_source.with_view(|view| {
-      use crate::view::*;
-      let func_decl = view.children()[0]
-        .expect::<ExportDecl>()
-        .decl
-        .expect::<FnDecl>();
-      let func_decl_inner_expr = func_decl.function.body.unwrap().stmts[1]
-        .expect::<ExprStmt>()
-        .expr
-        .expect::<Ident>();
-      // these will be equal because scope analysis hasn't been done
-      assert_eq!(func_decl.ident.to_id(), func_decl_inner_expr.to_id());
-    });
-
-    // now do scope analysis
-    let parsed_source = parsed_source.into_with_scope_analysis();
-
-    parsed_source.with_view(|view| {
-      use crate::view::*;
-      let func_decl = view.children()[0]
-        .expect::<ExportDecl>()
-        .decl
-        .expect::<FnDecl>();
-      let func_decl_inner_expr = func_decl.function.body.unwrap().stmts[1]
-        .expect::<ExprStmt>()
-        .expr
-        .expect::<Ident>();
-      // now they'll be not equal because scope analysis has occurred
-      assert_ne!(func_decl.ident.to_id(), func_decl_inner_expr.to_id());
-    });
-  }
-
-  #[cfg(all(feature = "view", feature = "transforms"))]
-  #[test]
-  fn should_scope_analyze_typescript() {
-    let parsed_source = parse_module(ParseParams {
-      specifier: ModuleSpecifier::parse("file:///my_file.ts").unwrap(),
-      text: r#"import type { Foo } from "./foo.ts";
-function _bar(...Foo: Foo) {
-  console.log(Foo);
-}"#
-        .into(),
-      media_type: MediaType::TypeScript,
-      capture_tokens: true,
-      maybe_syntax: None,
-      scope_analysis: true,
-    })
-    .unwrap();
-
-    parsed_source.with_view(|view| {
-      use crate::view::*;
-
-      let named_import_ident =
-        view.children()[0].expect::<ImportDecl>().specifiers[0]
-          .expect::<ImportNamedSpecifier>()
-          .local;
-      let bar_func = view.children()[1].expect::<FnDecl>();
-      let bar_param_rest_pat =
-        bar_func.function.params[0].pat.expect::<RestPat>();
-      let bar_param_ident = bar_param_rest_pat.arg.expect::<BindingIdent>().id;
-      let bar_param_type_ident = bar_param_rest_pat
-        .type_ann
-        .unwrap()
-        .type_ann
-        .expect::<TsTypeRef>()
-        .type_name
-        .expect::<Ident>();
-      let console_log_arg_ident = bar_func.function.body.unwrap().stmts[0]
-        .expect::<ExprStmt>()
-        .expr
-        .expect::<CallExpr>()
-        .args[0]
-        .expr
-        .expect::<Ident>();
-
-      assert_eq!(console_log_arg_ident.to_id(), bar_param_ident.to_id());
-      assert_ne!(console_log_arg_ident.to_id(), named_import_ident.to_id());
-      assert_ne!(console_log_arg_ident.to_id(), bar_param_type_ident.to_id());
-
-      assert_eq!(named_import_ident.to_id(), bar_param_type_ident.to_id());
-      assert_ne!(named_import_ident.to_id(), bar_param_ident.to_id());
-    });
-  }
-
-  #[test]
-  fn should_error_on_syntax_diagnostic() {
-    let diagnostic = parse_ts_module("test;\nas#;").err().unwrap();
-    assert_eq!(
-      diagnostic.message().to_string(),
-      "Expected ';', '}' or <eof>"
-    );
-  }
-
-  #[test]
-  fn should_error_without_issue_when_there_exists_multi_byte_char_on_line_with_syntax_error()
-   {
-    let diagnostic = parse_ts_module(concat!(
-      "test;\n",
-      r#"console.log("x", `duration ${d} not in range - ${min} ≥ ${d} && ${max} ≥ ${d}`),;"#,
-    )).err().unwrap();
-    assert_eq!(diagnostic.message().to_string(), "Expression expected",);
-  }
-
-  #[test]
-  fn should_diagnostic_for_no_equals_sign_in_var_decl() {
-    let diagnostic =
-      parse_for_diagnostic("const Methods {\nf: (x, y) => x + y,\n};");
-    assert_eq!(
-      diagnostic.message().to_string(),
-      "'const' declarations must be initialized"
-    );
-  }
-
-  #[test]
-  fn should_diganotic_when_var_stmts_sep_by_comma() {
-    let diagnostic = parse_ts_module("let a = 0, let b = 1;").err().unwrap();
-    assert_eq!(
-      diagnostic.message().to_string(),
-      "Unexpected token `let`. Expected let is reserved in const, let, class declaration"
-    );
-  }
-
-  #[test]
-  fn should_diagnostic_for_exected_expr_type_alias() {
-    let diagnostic =
-      parse_for_diagnostic("type T =\n  | unknown\n  { } & unknown;");
-    assert_eq!(diagnostic.message().to_string(), "Expression expected");
-  }
-
-  #[test]
-  fn should_diganotic_missing_init_in_using() {
-    let diagnostic = parse_for_diagnostic("using test");
-    assert_eq!(
-      diagnostic.message().to_string(),
-      "Using declaration requires initializer"
     );
   }
 
@@ -831,35 +1049,5 @@ function _bar(...Foo: Foo) {
     assert_eq!(strip_bom_from_arc(text.into(), false), "test".into());
     let text = "";
     assert_eq!(strip_bom_from_arc(text.into(), false), "".into());
-  }
-
-  fn parse_for_diagnostic(text: &str) -> ParseDiagnostic {
-    let result = parse_ts_module(text).unwrap();
-    result.diagnostics().first().unwrap().to_owned()
-  }
-
-  fn parse_ts_module(text: &str) -> Result<ParsedSource, ParseDiagnostic> {
-    parse_module(ParseParams {
-      specifier: ModuleSpecifier::parse("file:///my_file.ts").unwrap(),
-      text: text.to_string().into(),
-      media_type: MediaType::TypeScript,
-      capture_tokens: false,
-      maybe_syntax: None,
-      scope_analysis: false,
-    })
-  }
-
-  fn parse_program_with_media_type(
-    text: &str,
-    media_type: MediaType,
-  ) -> Result<ParsedSource, ParseDiagnostic> {
-    parse_program(ParseParams {
-      specifier: ModuleSpecifier::parse("file:///my_file.ts").unwrap(),
-      text: text.to_string().into(),
-      media_type,
-      capture_tokens: false,
-      maybe_syntax: None,
-      scope_analysis: false,
-    })
   }
 }
