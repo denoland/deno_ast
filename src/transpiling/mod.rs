@@ -237,6 +237,7 @@ impl TranspileOptions {
 
   fn as_typescript_config(&self) -> typescript::Config {
     typescript::Config {
+      flow_syntax: false,
       verbatim_module_syntax: self.verbatim_module_syntax,
       import_not_used_as_values: match self.imports_not_used_as_values {
         ImportsNotUsedAsValues::Remove => {
@@ -1266,7 +1267,11 @@ function App() {
     let expected = r#"import { jsxDEV as _jsxDEV, Fragment as _Fragment } from "jsx_lib/jsx-dev-runtime";
 function App() {
   return _jsxDEV("div", {
-    children: _jsxDEV(_Fragment, {}, void 0, false)
+    children: _jsxDEV(_Fragment, {}, void 0, false, {
+      fileName: "https://deno.land/x/mod.tsx",
+      lineNumber: 3,
+      columnNumber: 10
+    }, this)
   }, void 0, false, {
     fileName: "https://deno.land/x/mod.tsx",
     lineNumber: 3,
@@ -1532,8 +1537,15 @@ module.exports = function App() {
       .text;
     let expected = r#"function _ts_decorate(decorators, target, key, desc) {
   var c = arguments.length, r = c < 3 ? target : desc === null ? desc = Object.getOwnPropertyDescriptor(target, key) : desc, d;
-  if (typeof Reflect === "object" && typeof Reflect.decorate === "function") r = Reflect.decorate(decorators, target, key, desc);
-  else for(var i = decorators.length - 1; i >= 0; i--)if (d = decorators[i]) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
+  if (typeof Reflect === "object" && typeof Reflect.decorate === "function") {
+    r = Reflect.decorate(decorators, target, key, desc);
+  } else {
+    for(var i = decorators.length - 1; i >= 0; i--){
+      if (d = decorators[i]) {
+        r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
+      }
+    }
+  }
   return c > 3 && r && Object.defineProperty(target, key, r), r;
 }
 function enumerable(value) {

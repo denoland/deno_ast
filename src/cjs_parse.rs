@@ -419,7 +419,7 @@ fn get_object_define_get_prop(obj: &ObjectLit) -> Option<&Prop> {
 fn is_supported_object_prop(prop: &Prop) -> bool {
   match prop {
     Prop::Method(_) | Prop::KeyValue(_) | Prop::Shorthand(_) => true,
-    Prop::Getter(getter) => match &getter.body {
+    Prop::Getter(getter) => match &getter.function.body {
       Some(stmt) => is_non_side_effect_block_stmt(stmt),
       _ => false,
     },
@@ -445,8 +445,10 @@ fn get_prop_return_expr(prop: &Prop) -> Option<&Expr> {
     Prop::KeyValue(key_value) => match &*key_value.value {
       Expr::Fn(expr) => get_function_return_expr(&expr.function),
       Expr::Arrow(expr) => match &*expr.body {
-        BlockStmtOrExpr::BlockStmt(stmt) => get_block_stmt_return_expr(stmt),
-        BlockStmtOrExpr::Expr(expr) => Some(expr),
+        ArrowFunctionBody::FunctionBody(stmt) => {
+          get_block_stmt_return_expr(stmt)
+        }
+        ArrowFunctionBody::Expr(expr) => Some(expr),
       },
       _ => None,
     },
@@ -462,14 +464,16 @@ fn is_non_side_effect_function(function: &Function) -> bool {
     .unwrap_or(false)
 }
 
-fn is_non_side_effect_block_stmt_or_expr(node: &BlockStmtOrExpr) -> bool {
+fn is_non_side_effect_block_stmt_or_expr(node: &ArrowFunctionBody) -> bool {
   match node {
-    BlockStmtOrExpr::BlockStmt(stmt) => is_non_side_effect_block_stmt(stmt),
-    BlockStmtOrExpr::Expr(expr) => is_non_side_effect_expr(expr),
+    ArrowFunctionBody::FunctionBody(stmt) => {
+      is_non_side_effect_block_stmt(stmt)
+    }
+    ArrowFunctionBody::Expr(expr) => is_non_side_effect_expr(expr),
   }
 }
 
-fn is_non_side_effect_block_stmt(stmt: &BlockStmt) -> bool {
+fn is_non_side_effect_block_stmt(stmt: &FunctionBody) -> bool {
   match get_block_stmt_return_expr(stmt) {
     Some(expr) => is_non_side_effect_expr(expr),
     None => false,
@@ -480,7 +484,7 @@ fn get_function_return_expr(function: &Function) -> Option<&Expr> {
   function.body.as_ref().and_then(get_block_stmt_return_expr)
 }
 
-fn get_block_stmt_return_expr(stmt: &BlockStmt) -> Option<&Expr> {
+fn get_block_stmt_return_expr(stmt: &FunctionBody) -> Option<&Expr> {
   if stmt.stmts.len() > 1 || stmt.stmts.is_empty() {
     return None;
   }

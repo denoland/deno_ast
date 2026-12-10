@@ -2,7 +2,7 @@
 
 use crate::swc::ast::Id;
 use crate::swc::ast::{
-  ArrowExpr, BlockStmt, BlockStmtOrExpr, CatchClause, ClassDecl, ClassExpr,
+  ArrowExpr, ArrowFunctionBody, BlockStmt, CatchClause, ClassDecl, ClassExpr,
   DoWhileStmt, Expr, FnDecl, FnExpr, ForInStmt, ForOfStmt, ForStmt, Function,
   Ident, ImportDefaultSpecifier, ImportNamedSpecifier, ImportStarAsSpecifier,
   Param, Pat, SwitchStmt, TsInterfaceDecl, TsTypeAliasDecl, VarDecl,
@@ -191,10 +191,10 @@ impl Visit for Analyzer<'_> {
   }
 
   /// Overriden not to add ScopeKind::Block
-  fn visit_block_stmt_or_expr(&mut self, n: &BlockStmtOrExpr) {
+  fn visit_arrow_function_body(&mut self, n: &ArrowFunctionBody) {
     match n {
-      BlockStmtOrExpr::BlockStmt(s) => s.stmts.visit_with(self),
-      BlockStmtOrExpr::Expr(e) => e.visit_with(self),
+      ArrowFunctionBody::FunctionBody(s) => s.stmts.visit_with(self),
+      ArrowFunctionBody::Expr(e) => e.visit_with(self),
     }
   }
 
