@@ -351,7 +351,8 @@ fn jsx_text_to_str(
 ) -> String {
   let mut text = String::new();
 
-  let mut lines = jsx_text.value.lines().enumerate().peekable();
+  let jsx_text_value = jsx_text.value.to_string_lossy();
+  let mut lines = jsx_text_value.lines().enumerate().peekable();
   while let Some((i, line)) = lines.next() {
     let mut line = if i != 0 { line.trim_start() } else { line };
 
@@ -531,7 +532,7 @@ fn merge_serializable_children(
               let atom = Atom::new(buf);
               normalized_children.push(JSXElementChild::JSXText(JSXText {
                 span: DUMMY_SP,
-                value: atom.clone(),
+                value: atom.clone().into(),
                 raw: atom,
               }));
 
@@ -547,7 +548,7 @@ fn merge_serializable_children(
           let atom = Atom::new(buf);
           normalized_children.push(JSXElementChild::JSXText(JSXText {
             span: DUMMY_SP,
-            value: atom.clone(),
+            value: atom.clone().into(),
             raw: atom,
           }));
 
@@ -569,7 +570,7 @@ fn merge_serializable_children(
           let atom = Atom::new(buf);
           normalized_children.push(JSXElementChild::JSXText(JSXText {
             span: DUMMY_SP,
-            value: atom.clone(),
+            value: atom.clone().into(),
             raw: atom,
           }));
 
@@ -585,7 +586,7 @@ fn merge_serializable_children(
     let atom = Atom::new(buf);
     normalized_children.push(JSXElementChild::JSXText(JSXText {
       span: DUMMY_SP,
-      value: atom.clone(),
+      value: atom.clone().into(),
       raw: atom,
     }));
   }
@@ -767,7 +768,7 @@ impl JsxPrecompile {
               JSXElementChild::JSXText(jsx_text) => {
                 elems.push(Some(ExprOrSpread {
                   spread: None,
-                  expr: Box::new(string_lit_expr(jsx_text.value.into())),
+                  expr: Box::new(string_lit_expr(jsx_text.value)),
                 }));
               }
               // Case: <div>{2 + 2}</div>
@@ -1068,7 +1069,7 @@ impl JsxPrecompile {
           strings
             .last_mut()
             .unwrap()
-            .push_str(jsx_text.value.as_ref());
+            .push_str(&jsx_text.value.to_string_lossy());
         }
         // Case: <div>{2 + 2}</div>
         JSXElementChild::JSXExprContainer(jsx_expr_container) => {

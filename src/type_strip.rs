@@ -98,7 +98,7 @@ mod tests {
     let result = strip(code).unwrap();
     assert_eq!(
       result,
-      "                  \n               \n              \n \nconst p         = { name: \"Alice\", age: 30 };"
+      ";                 \n               \n              \n \nconst p         = { name: \"Alice\", age: 30 };"
     );
   }
 
@@ -108,7 +108,7 @@ mod tests {
     let result = strip(code).unwrap();
     assert_eq!(
       result,
-      "                              \nconst x         = \"hello\";"
+      ";                             \nconst x         = \"hello\";"
     );
   }
 
@@ -167,7 +167,7 @@ mod tests {
   fn test_type_strip_import_type() {
     let code = "import type { MyType } from \"./types\";";
     let result = strip(code).unwrap();
-    assert_eq!(result, "                                      ");
+    assert_eq!(result, ";                                     ");
   }
 
   #[test]

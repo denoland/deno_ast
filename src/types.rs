@@ -345,8 +345,14 @@ impl ParseDiagnostic {
     specifier: &ModuleSpecifier,
     source: SourceTextInfo,
   ) -> ParseDiagnostic {
+    let mut range = err.range();
+    let source_range = source.range();
+    if range.start == range.end && range.end == source_range.end {
+      let pos = source_range.start + source.text_str().trim_end().len();
+      range = SourceRange::new(pos, pos);
+    }
     ParseDiagnostic(Box::new(ParseDiagnosticInner {
-      range: err.range(),
+      range,
       specifier: specifier.clone(),
       kind: err.into_kind(),
       source,

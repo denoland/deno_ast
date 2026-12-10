@@ -40,9 +40,14 @@ impl MultiThreadedComments {
   }
 
   pub fn from_leading_and_trailing(
-    leading: SingleThreadedCommentsMapInner,
-    trailing: SingleThreadedCommentsMapInner,
+    mut leading: SingleThreadedCommentsMapInner,
+    mut trailing: SingleThreadedCommentsMapInner,
   ) -> Self {
+    for comments in leading.values_mut().chain(trailing.values_mut()) {
+      comments.shrink_to_fit();
+    }
+    leading.shrink_to_fit();
+    trailing.shrink_to_fit();
     Self {
       inner: Arc::new(MultiThreadedCommentsInner { leading, trailing }),
     }
